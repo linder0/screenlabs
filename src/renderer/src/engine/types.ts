@@ -1,0 +1,84 @@
+import type { RawEvent } from '@shared/types'
+
+export type AspectId = 'source' | '16:9' | '9:16' | '1:1' | '4:3'
+
+export interface StyleSettings {
+  /** Output aspect ratio. Late-bound: reframes preview + export without recropping pixels. */
+  aspect: AspectId
+  /** Background preset id from backgrounds.ts */
+  background: string
+  /** Padding around the card, as a fraction of the canvas' smaller dimension (0..0.25). */
+  padding: number
+  /** Corner radius in px at 1080p reference scale. */
+  cornerRadius: number
+  /** Shadow strength 0..1. */
+  shadow: number
+  /** How aggressively the auto-camera zooms, 0..1. */
+  zoomIntensity: number
+  /** Cursor size multiplier. */
+  cursorSize: number
+}
+
+export const DEFAULT_STYLE: StyleSettings = {
+  aspect: 'source',
+  background: 'indigo',
+  padding: 0.07,
+  cornerRadius: 0,
+  shadow: 0.7,
+  zoomIntensity: 0.6,
+  cursorSize: 1.4
+}
+
+export const ASPECTS: { id: AspectId; label: string }[] = [
+  { id: 'source', label: 'Source' },
+  { id: '16:9', label: '16:9' },
+  { id: '9:16', label: '9:16' },
+  { id: '1:1', label: '1:1' },
+  { id: '4:3', label: '4:3' }
+]
+
+/** Output pixel dimensions for a given aspect, keeping the source for 'source'. */
+export function outputDimensions(aspect: AspectId, srcW: number, srcH: number): { width: number; height: number } {
+  const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2)
+  switch (aspect) {
+    case '16:9':
+      return { width: 1920, height: 1080 }
+    case '9:16':
+      return { width: 1080, height: 1920 }
+    case '1:1':
+      return { width: 1080, height: 1080 }
+    case '4:3':
+      return { width: 1440, height: 1080 }
+    case 'source':
+    default:
+      return { width: even(srcW), height: even(srcH) }
+  }
+}
+
+export interface CameraState {
+  /** Normalized center of the visible region within the video, 0..1. */
+  cx: number
+  cy: number
+  /** 1 = full frame visible, 2 = seeing half the frame, etc. */
+  zoom: number
+}
+
+export interface Ripple {
+  x: number
+  y: number
+  /** 0..1 animation progress. */
+  progress: number
+}
+
+export interface SceneFrame {
+  camera: CameraState
+  cursor: { x: number; y: number; visible: boolean; pressed: boolean }
+  ripples: Ripple[]
+}
+
+export interface ProjectInputs {
+  events: RawEvent[]
+  durationSec: number
+  videoWidth: number
+  videoHeight: number
+}

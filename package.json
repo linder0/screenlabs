@@ -1,0 +1,64 @@
+{
+  "name": "screen-studio-dupe",
+  "version": "0.1.0",
+  "description": "Opinionated cinematography engine for UI — a Screen Studio-style recorder",
+  "main": "out/main/index.js",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build:sidecar": "./scripts/build-sidecar.sh",
+    "dev": "electron-vite dev",
+    "build": "electron-vite build",
+    "start": "electron-vite preview",
+    "test": "tsx scripts/engine-test.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
+    "dist": "npm run build:sidecar && npm run build && electron-builder --mac",
+    "dist:dmg": "npm run build:sidecar && npm run build && electron-builder --mac dmg"
+  },
+  "dependencies": {
+    "mp4-muxer": "^5.2.1"
+  },
+  "build": {
+    "appId": "com.screenstudiodupe.app",
+    "productName": "Screen Studio Dupe",
+    "asar": true,
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "sidecar/capture",
+        "to": "sidecar/capture"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "mac": {
+      "target": [
+        "dir"
+      ],
+      "category": "public.app-category.productivity",
+      "extendInfo": {
+        "NSCameraUsageDescription": "Screen Studio Dupe records your screen and input.",
+        "NSMicrophoneUsageDescription": "Screen Studio Dupe records your screen and input.",
+        "NSScreenCaptureUsageDescription": "Screen Studio Dupe records your screen."
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.8",
+    "@types/react-dom": "^19.1.6",
+    "@vitejs/plugin-react": "^4.6.0",
+    "electron": "^37.2.0",
+    "electron-builder": "^26.15.3",
+    "electron-vite": "^4.0.0",
+    "puppeteer-core": "^25.3.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "tsx": "^4.23.1",
+    "typescript": "^5.8.3",
+    "vite": "^7.0.0"
+  }
+}
