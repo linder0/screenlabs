@@ -14,15 +14,17 @@ export default function App({ route }: { route: string }): React.JSX.Element {
 function EditorApp(): React.JSX.Element {
   const [recording, setRecording] = useState<RecordingMeta | null>(null)
 
-  useEffect(() => window.editorEvents.onRecordingLoaded((meta) => setRecording(meta)), [])
+  useEffect(
+    () => window.editorEvents.onRecordingLoaded((meta) => setRecording(meta as RecordingMeta)),
+    []
+  )
 
   return (
-    <div className="app">
-      <div className="titlebar" />
+    <div className="flex h-full flex-col">
       {recording ? (
         <EditScreen meta={recording} onBack={() => setRecording(null)} />
       ) : (
-        <EditorHome />
+        <EditorHome onOpen={setRecording} />
       )}
     </div>
   )

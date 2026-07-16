@@ -3,7 +3,8 @@ import { drawScene } from './compositor'
 import type { Project } from './scene'
 import type { StyleSettings } from './types'
 
-const FPS = 30
+// Match the 60fps capture so zoom/pan motion stays buttery like Screen Studio.
+const FPS = 60
 
 export interface ExportOptions {
   project: Project
@@ -106,7 +107,12 @@ export async function exportMp4({
 async function pickEncoderConfig(width: number, height: number): Promise<VideoEncoderConfig | null> {
   // High profile, level chosen generously; try hardware first.
   const codec = 'avc1.640033'
-  const bitrate = Math.min(30_000_000, Math.round(width * height * 4))
+  // Bits-per-pixel-per-frame model so the target scales with both resolution and
+  // frame rate. ~0.10 bpp is visually near-transparent for screen content;
+  // clamped to a sane floor/ceiling. (1080p60 ≈ 12.4 Mbps, 1440p60 ≈ 22 Mbps.)
+  const bitrate = Math.round(
+    Math.min(80_000_000, Math.max(12_000_000, width * height * FPS * 0.1))
+  )
   for (const acceleration of ['prefer-hardware', 'prefer-software'] as const) {
     const config: VideoEncoderConfig = {
       codec,

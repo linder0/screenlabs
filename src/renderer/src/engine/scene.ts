@@ -1,8 +1,8 @@
 import type { RawEvent } from '@shared/types'
 import { analyzeEvents, type AttentionSegment } from './analyzer'
-import { planCamera, type CameraPlan } from './camera'
+import { planCameraFromRegions, type CameraPlan } from './camera'
 import { buildCursorTrack, type CursorTrack } from './cursor'
-import type { SceneFrame } from './types'
+import type { SceneFrame, ZoomRegion } from './types'
 
 /**
  * The zoom-independent analysis of a recording: attention segments and the
@@ -36,28 +36,30 @@ export function analyzeRecording(
 /**
  * A Project is the fully-late-bound description of the movie. evaluate(t) yields
  * everything the compositor needs to draw a frame; the compositor itself never
- * decides anything. Only the camera plan depends on zoom intensity, so rebuilding
- * a project for a new zoom is cheap.
+ * decides anything. The camera plan is built from the editable zoom regions, so
+ * rebuilding a project after a zoom edit is cheap.
  */
 export interface Project {
   durationSec: number
   videoWidth: number
   videoHeight: number
   segments: AttentionSegment[]
+  zooms: ZoomRegion[]
   camera: CameraPlan
   cursor: CursorTrack
   evaluate(t: number): SceneFrame
 }
 
-export function buildProject(analysis: RecordingAnalysis, zoomIntensity: number): Project {
+export function buildProject(analysis: RecordingAnalysis, zooms: ZoomRegion[]): Project {
   const { segments, cursor, durationSec, videoWidth, videoHeight } = analysis
-  const camera = planCamera(segments, durationSec, zoomIntensity)
+  const camera = planCameraFromRegions(zooms, durationSec)
 
   return {
     durationSec,
     videoWidth,
     videoHeight,
     segments,
+    zooms,
     camera,
     cursor,
     evaluate(t: number): SceneFrame {

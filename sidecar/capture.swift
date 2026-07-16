@@ -68,6 +68,10 @@ guard args.count >= 3 else {
 let outputDir = args[1]
 let mode = args[2]
 
+// System-audio capture is opt-in via the environment so it doesn't disturb the
+// positional argument parsing below.
+let audioEnabled = ProcessInfo.processInfo.environment["CAPTURE_SYSTEM_AUDIO"] == "1"
+
 // Window capture via ScreenCaptureKit needs a window-server (CGS) connection,
 // which a plain CLI tool lacks. Initializing NSApplication establishes it.
 let nsApp = NSApplication.shared
@@ -216,7 +220,9 @@ let writerInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
     AVVideoWidthKey: pixelWidth,
     AVVideoHeightKey: pixelHeight,
     AVVideoCompressionPropertiesKey: [
-        AVVideoAverageBitRateKey: min(40_000_000, pixelWidth * pixelHeight * 4),
+        // High-bitrate master: this file is re-encoded on export, so favor a
+        // near-transparent capture (crisp text/gradients) over small size.
+        AVVideoAverageBitRateKey: min(120_000_000, pixelWidth * pixelHeight * 8),
         AVVideoExpectedSourceFrameRateKey: 60,
         AVVideoMaxKeyFrameIntervalKey: 120,
         AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
@@ -227,6 +233,23 @@ writerInput.expectsMediaDataInRealTime = true
 // served over media:// (otherwise large recordings fail to demux in Chromium).
 writer.shouldOptimizeForNetworkUse = true
 writer.add(writerInput)
+
+// Optional AAC audio track (system audio via ScreenCaptureKit).
+var audioInput: AVAssetWriterInput?
+if audioEnabled {
+    let ai = AVAssetWriterInput(mediaType: .audio, outputSettings: [
+        AVFormatIDKey: kAudioFormatMPEG4AAC,
+        AVSampleRateKey: 48000,
+        AVNumberOfChannelsKey: 2,
+        AVEncoderBitRateKey: 128_000,
+    ])
+    ai.expectsMediaDataInRealTime = true
+    if writer.canAdd(ai) {
+        writer.add(ai)
+        audioInput = ai
+    }
+}
+
 guard writer.startWriting() else {
     fail("writer failed to start: \(writer.error.map(String.init(describing:)) ?? "unknown")")
 }
@@ -236,19 +259,30 @@ guard writer.startWriting() else {
 final class StreamOutput: NSObject, SCStreamOutput, SCStreamDelegate {
     let writer: AVAssetWriter
     let input: AVAssetWriterInput
+    let audioInput: AVAssetWriterInput?
     let log: EventLog
     let metaLine: String
     var firstPTS: CMTime?
     var lastPTS: CMTime?
 
-    init(writer: AVAssetWriter, input: AVAssetWriterInput, log: EventLog, metaLine: String) {
+    init(writer: AVAssetWriter, input: AVAssetWriterInput, audioInput: AVAssetWriterInput?, log: EventLog, metaLine: String) {
         self.writer = writer
         self.input = input
+        self.audioInput = audioInput
         self.log = log
         self.metaLine = metaLine
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        // Audio: append once the writer session has started (on the first video
+        // frame) and the sample is at/after the session start time.
+        if type == .audio {
+            guard let audioInput, let first = firstPTS, sampleBuffer.isValid else { return }
+            let apts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+            guard CMTimeCompare(apts, first) >= 0, audioInput.isReadyForMoreMediaData else { return }
+            audioInput.append(sampleBuffer)
+            return
+        }
         guard type == .screen,
               sampleBuffer.isValid,
               CMSampleBufferGetImageBuffer(sampleBuffer) != nil else { return }
@@ -280,9 +314,10 @@ final class StreamOutput: NSObject, SCStreamOutput, SCStreamDelegate {
 
 let metaLine = """
 {"type":"meta","videoWidth":\(pixelWidth),"videoHeight":\(pixelHeight),\
-"displayWidth":\(Int(captureRect.width)),"displayHeight":\(Int(captureRect.height))}
+"displayWidth":\(Int(captureRect.width)),"displayHeight":\(Int(captureRect.height)),\
+"hasAudio":\(audioInput != nil)}
 """
-let output = StreamOutput(writer: writer, input: writerInput, log: eventLog, metaLine: metaLine)
+let output = StreamOutput(writer: writer, input: writerInput, audioInput: audioInput, log: eventLog, metaLine: metaLine)
 
 let config = SCStreamConfiguration()
 config.width = pixelWidth
@@ -294,6 +329,12 @@ config.queueDepth = 8
 if let sr = sourceRect {
     config.sourceRect = sr
 }
+if audioInput != nil {
+    config.capturesAudio = true
+    config.sampleRate = 48000
+    config.channelCount = 2
+    config.excludesCurrentProcessAudio = true
+}
 
 let stream = SCStream(filter: filter, configuration: config, delegate: output)
 let sampleQueue = DispatchQueue(label: "capture.samples")
@@ -301,6 +342,15 @@ do {
     try stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: sampleQueue)
 } catch {
     fail("addStreamOutput failed: \(error.localizedDescription)")
+}
+if audioInput != nil {
+    let audioQueue = DispatchQueue(label: "capture.audio")
+    do {
+        try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: audioQueue)
+    } catch {
+        // Non-fatal: keep recording video even if audio can't attach.
+        FileHandle.standardError.write(("audio output failed: \(error.localizedDescription)\n").data(using: .utf8)!)
+    }
 }
 
 let startSem = DispatchSemaphore(value: 0)
@@ -399,6 +449,7 @@ func finishAndExit() {
     stopSem.wait()
 
     writerInput.markAsFinished()
+    audioInput?.markAsFinished()
     let finishSem = DispatchSemaphore(value: 0)
     writer.finishWriting { finishSem.signal() }
     finishSem.wait()

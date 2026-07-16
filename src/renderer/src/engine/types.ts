@@ -22,7 +22,7 @@ export interface StyleSettings {
 export const DEFAULT_STYLE: StyleSettings = {
   aspect: 'source',
   background: 'indigo',
-  padding: 0.07,
+  padding: 0,
   cornerRadius: 0,
   shadow: 0.7,
   zoomIntensity: 0.6,
@@ -37,18 +37,22 @@ export const ASPECTS: { id: AspectId; label: string }[] = [
   { id: '4:3', label: '4:3' }
 ]
 
-/** Output pixel dimensions for a given aspect, keeping the source for 'source'. */
+/**
+ * Output pixel dimensions for a given aspect. Fixed aspects render at a 1440p
+ * tier (vs. 1080p) so exported detail/text stays crisp like Screen Studio;
+ * 'source' preserves the full Retina capture resolution.
+ */
 export function outputDimensions(aspect: AspectId, srcW: number, srcH: number): { width: number; height: number } {
   const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2)
   switch (aspect) {
     case '16:9':
-      return { width: 1920, height: 1080 }
+      return { width: 2560, height: 1440 }
     case '9:16':
-      return { width: 1080, height: 1920 }
+      return { width: 1440, height: 2560 }
     case '1:1':
-      return { width: 1080, height: 1080 }
+      return { width: 1440, height: 1440 }
     case '4:3':
-      return { width: 1440, height: 1080 }
+      return { width: 1920, height: 1440 }
     case 'source':
     default:
       return { width: even(srcW), height: even(srcH) }
@@ -61,6 +65,25 @@ export interface CameraState {
   cy: number
   /** 1 = full frame visible, 2 = seeing half the frame, etc. */
   zoom: number
+}
+
+/**
+ * A user-editable zoom on the timeline. Seeded from auto-detected attention
+ * segments, then freely moved/resized/retargeted. Regions are the single source
+ * of truth for the camera path; both preview and export plan from the same list.
+ */
+export interface ZoomRegion {
+  id: string
+  /** Seconds. */
+  start: number
+  end: number
+  /** Zoom level (1 = full frame). */
+  zoom: number
+  /** Normalized target center within the video, 0..1. */
+  cx: number
+  cy: number
+  /** True if created by auto-detection (vs. added/edited by the user). */
+  auto: boolean
 }
 
 export interface Ripple {

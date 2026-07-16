@@ -12,6 +12,11 @@ import {
 import WidgetCountdown from './widget/WidgetCountdown'
 import RecordingControl from './widget/RecordingControl'
 import SourceList, { type SourceItem } from './widget/SourceList'
+import { WIDGET_BASE, WIDGET_GLASS } from './widget/chrome'
+import { SegmentButton, SegmentGroup, cn } from '@/ui'
+
+const W_OPT = 'flex items-center gap-1.5 whitespace-nowrap text-[12px] text-fg-dim'
+const W_MODE = 'gap-[3px] px-3 py-[7px] text-[11px]'
 
 type Phase = 'idle' | 'countdown' | 'recording' | 'starting'
 type Expanded = null | 'display' | 'window'
@@ -33,6 +38,7 @@ export default function RecorderWidget(): React.JSX.Element {
   const [count, setCount] = useState(3)
   const [elapsed, setElapsed] = useState(0)
   const [error, setError] = useState<string | null>(null)
+  const [systemAudio, setSystemAudio] = useState(false)
 
   useEffect(() => {
     window.recorder.listDisplays().then((list) => {
@@ -99,7 +105,7 @@ export default function RecorderWidget(): React.JSX.Element {
       void (async () => {
         setPhase('starting')
         try {
-          await window.recorder.startRecording(target)
+          await window.recorder.startRecording({ ...target, systemAudio })
           setElapsed(0)
           setPhase('recording')
         } catch (err) {
@@ -111,7 +117,7 @@ export default function RecorderWidget(): React.JSX.Element {
     }
     const t = setTimeout(() => setCount((c) => c - 1), 700)
     return () => clearTimeout(t)
-  }, [phase, count, target])
+  }, [phase, count, target, systemAudio])
 
   const startCountdown = (): void => {
     if (!target) return
@@ -192,68 +198,69 @@ export default function RecorderWidget(): React.JSX.Element {
   }))
 
   return (
-    <div className="widget widget-idle">
-      <div className="widget-bar">
-        <button className="w-close" onClick={() => void cancel()} title="Close">
+    <div className={cn(WIDGET_BASE, 'flex-col gap-1.5 p-2')}>
+      <div className={cn(WIDGET_GLASS, 'flex w-[700px] items-center gap-2 rounded-[18px] px-3 py-2')}>
+        <button
+          className="flex h-[30px] w-[30px] flex-shrink-0 cursor-pointer items-center justify-center rounded-full border-none bg-white/[0.08] text-[12px] text-fg-dim hover:bg-white/[0.16] hover:text-fg"
+          onClick={() => void cancel()}
+          title="Close"
+        >
           ✕
         </button>
 
-        <div className="w-modes">
-          <ModeBtn label="Display" icon={<DisplayIcon />} active={mode === 'display' && !expanded} onClick={pickDisplayMode} />
-          <ModeBtn label="Window" icon={<WindowIcon />} active={expanded === 'window' || mode === 'window'} onClick={() => void pickWindowMode()} />
-          <ModeBtn label="Area" icon={<AreaIcon />} active={mode === 'area'} onClick={() => void pickArea()} />
-          <ModeBtn label="Device" icon={<DeviceIcon />} disabled />
-        </div>
+        <SegmentGroup className="gap-1">
+          <SegmentButton variant="solid" icon={<DisplayIcon />} active={mode === 'display' && !expanded} onClick={pickDisplayMode} title="Display" className={W_MODE}>
+            Display
+          </SegmentButton>
+          <SegmentButton variant="solid" icon={<WindowIcon />} active={expanded === 'window' || mode === 'window'} onClick={() => void pickWindowMode()} title="Window" className={W_MODE}>
+            Window
+          </SegmentButton>
+          <SegmentButton variant="solid" icon={<AreaIcon />} active={mode === 'area'} onClick={() => void pickArea()} title="Area" className={W_MODE}>
+            Area
+          </SegmentButton>
+          <SegmentButton variant="solid" icon={<DeviceIcon />} disabled title="Device (coming soon)" className={W_MODE}>
+            Device
+          </SegmentButton>
+        </SegmentGroup>
 
-        <div className="w-divider" />
+        <div className="mx-0.5 h-[34px] w-px bg-white/10" />
 
-        <div className="w-options">
-          <span className="w-opt disabled" title="Camera (coming soon)">
+        <div className="flex min-w-0 flex-1 flex-col gap-[3px]">
+          <span className={cn(W_OPT, 'opacity-45')} title="Camera (coming soon)">
             <CameraIcon /> No camera
           </span>
-          <span className="w-opt disabled" title="Microphone (coming soon)">
+          <span className={cn(W_OPT, 'opacity-45')} title="Microphone (coming soon)">
             <MicIcon /> Microphone
           </span>
-          <span className="w-opt disabled" title="System audio (coming soon)">
+          <button
+            className={cn(
+              W_OPT,
+              'cursor-pointer rounded-md border-none bg-transparent px-1.5 py-0.5 text-left transition-[background-color,color] duration-100 hover:text-fg',
+              systemAudio && 'bg-accent/20 text-accent'
+            )}
+            onClick={() => setSystemAudio((v) => !v)}
+            title="Capture system audio"
+          >
             <AudioIcon /> System audio
-          </span>
+          </button>
         </div>
 
-        <button className="w-record" onClick={startCountdown} disabled={!target} title="Start recording">
-          <span className="w-record-dot" />
+        <button
+          className="flex h-[46px] w-[46px] flex-shrink-0 cursor-pointer items-center justify-center rounded-full border-[3px] border-white/85 bg-transparent transition-transform duration-[80ms] enabled:hover:scale-[1.06] disabled:cursor-default disabled:opacity-40"
+          onClick={startCountdown}
+          disabled={!target}
+          title="Start recording"
+        >
+          <span className="h-[30px] w-[30px] rounded-full bg-danger" />
         </button>
       </div>
 
-      <div className="w-target">{error ? <span className="w-error">{error}</span> : targetLabel}</div>
+      <div className="max-w-[680px] overflow-hidden rounded-lg bg-glass-dim px-3 py-1 text-[12px] text-ellipsis whitespace-nowrap text-fg-dim">
+        {error ? <span className="text-danger-soft">{error}</span> : targetLabel}
+      </div>
 
       {expanded === 'display' && <SourceList items={displayItems} emptyText="No displays found." />}
       {expanded === 'window' && <SourceList items={windowItems} emptyText="No capturable windows found." />}
     </div>
-  )
-}
-
-function ModeBtn({
-  label,
-  icon,
-  active,
-  disabled,
-  onClick
-}: {
-  label: string
-  icon: React.ReactNode
-  active?: boolean
-  disabled?: boolean
-  onClick?: () => void
-}): React.JSX.Element {
-  return (
-    <button
-      className={`w-mode${active ? ' active' : ''}`}
-      disabled={disabled}
-      onClick={onClick}
-      title={disabled ? `${label} (coming soon)` : label}
-    >
-      {icon}
-      <span>{label}</span>
-    </button>
   )
 }

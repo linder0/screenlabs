@@ -16,10 +16,16 @@ const recorder: RecorderApi = {
   stopRecording: () => ipcRenderer.invoke('recording:stop'),
   cancelRecording: () => ipcRenderer.invoke('recording:cancel'),
   newRecording: () => ipcRenderer.send('widget:show'),
+  revealRecording: (folder) => ipcRenderer.send('recording:reveal', folder),
   resizeWidget: (width, height) => ipcRenderer.send('widget:resize', width, height),
   saveExport: (data, defaultName) => ipcRenderer.invoke('export:save', data, defaultName),
   onRecordingError: (cb) => subscribe<[string]>('recording-error', cb),
-  onStopRequested: (cb) => subscribe('stop-requested', cb)
+  onStopRequested: (cb) => subscribe('stop-requested', cb),
+  listRecordings: () => ipcRenderer.invoke('recordings:list'),
+  openRecording: (folder) => ipcRenderer.invoke('recording:open', folder),
+  openRecordingDialog: () => ipcRenderer.invoke('recording:open-dialog'),
+  deleteRecording: (folder) => ipcRenderer.invoke('recording:delete', folder),
+  newWindow: () => ipcRenderer.send('editor:new-window')
 }
 
 const overlay: OverlayApi = {

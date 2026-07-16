@@ -14,6 +14,8 @@ export interface MetaEvent {
   /** Display size in points (event coordinates are normalized against this). */
   displayWidth: number
   displayHeight: number
+  /** Whether an audio track was captured into screen.mp4. */
+  hasAudio?: boolean
 }
 
 /** All event times are seconds relative to the first video frame. */
@@ -76,6 +78,8 @@ export interface CaptureTarget {
   displayId?: number
   windowId?: number
   rect?: CaptureRect
+  /** Capture system audio into the recording. */
+  systemAudio?: boolean
 }
 
 export interface RecordingMeta {
@@ -85,7 +89,22 @@ export interface RecordingMeta {
   videoWidth: number
   videoHeight: number
   durationSec: number
+  hasAudio: boolean
   events: RawEvent[]
+}
+
+/** Lightweight summary of a saved recording, for the home/start screen list. */
+export interface RecordingInfo {
+  folder: string
+  name: string
+  /** Epoch millis the recording was created. */
+  createdAt: number
+  videoWidth: number
+  videoHeight: number
+  durationSec: number
+  hasAudio: boolean
+  /** media:// URL usable as a <video>/thumbnail source. */
+  videoUrl: string
 }
 
 export interface RecorderApi {
@@ -96,10 +115,21 @@ export interface RecorderApi {
   stopRecording(): Promise<RecordingMeta>
   cancelRecording(): Promise<void>
   newRecording(): void
+  revealRecording(folder: string): void
   resizeWidget(width: number, height: number): void
   saveExport(data: ArrayBuffer, defaultName: string): Promise<string | null>
   onRecordingError(cb: (message: string) => void): () => void
   onStopRequested(cb: () => void): () => void
+  /** List saved recordings for the home screen, newest first. */
+  listRecordings(): Promise<RecordingInfo[]>
+  /** Load a saved recording by its folder path. */
+  openRecording(folder: string): Promise<RecordingMeta | null>
+  /** Prompt the user to pick a recording (folder or .mp4) and load it. */
+  openRecordingDialog(): Promise<RecordingMeta | null>
+  /** Permanently delete a saved recording folder. */
+  deleteRecording(folder: string): Promise<boolean>
+  /** Open a fresh editor window at the home screen. */
+  newWindow(): void
 }
 
 /** API available to the area-selection overlay window. */

@@ -2,6 +2,7 @@ import { app, Menu, shell, type MenuItemConstructorOptions } from 'electron'
 
 interface MenuActions {
   newRecording: () => void
+  newWindow: () => void
   startExport: () => void
   hasEditor: () => boolean
 }
@@ -27,6 +28,11 @@ export function buildMenu(actions: MenuActions): Menu {
           label: 'New Recording…',
           accelerator: 'CmdOrCtrl+N',
           click: () => actions.newRecording()
+        },
+        {
+          label: 'New Window',
+          accelerator: 'CmdOrCtrl+Shift+N',
+          click: () => actions.newWindow()
         },
         { type: 'separator' },
         { role: 'close' }

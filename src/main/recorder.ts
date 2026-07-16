@@ -1,11 +1,11 @@
 import { spawn, ChildProcess, execFile } from 'child_process'
 import { app } from 'electron'
 import { createInterface } from 'readline'
-import { existsSync } from 'fs'
-import { readFile } from 'fs/promises'
+import { existsSync, statSync } from 'fs'
+import { readdir, readFile, rm, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { promisify } from 'util'
-import type { CaptureTarget, RawEvent, RecordingMeta, WindowInfo } from '@shared/types'
+import type { CaptureTarget, RawEvent, RecordingInfo, RecordingMeta, WindowInfo } from '@shared/types'
 
 const execFileAsync = promisify(execFile)
 
@@ -36,6 +36,119 @@ export async function listWindows(): Promise<WindowInfo[]> {
     console.error('list-windows failed', err)
     return []
   }
+}
+
+/** Persisted alongside each recording so we can restore it without the sidecar. */
+interface StoredMeta {
+  name: string
+  createdAt: number
+  videoWidth: number
+  videoHeight: number
+  durationSec: number
+  hasAudio: boolean
+}
+
+export function recordingsDir(): string {
+  return join(app.getPath('userData'), 'recordings')
+}
+
+/** Human-friendly default like "Recording Jul 15, 7:41 PM". */
+function defaultRecordingName(ms: number = Date.now()): string {
+  const d = new Date(ms)
+  const date = d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  const time = d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  return `Recording ${date}, ${time}`
+}
+
+function videoUrlFor(folder: string): string {
+  return 'media://' + encodeURI(join(folder, 'screen.mp4'))
+}
+
+function parseEvents(raw: string): RawEvent[] {
+  return raw
+    .split('\n')
+    .filter((l) => l.trim().length > 0)
+    .map((l) => JSON.parse(l))
+}
+
+/** Reconstruct full editor metadata (including events) from a saved folder. */
+export async function loadRecordingMeta(folder: string): Promise<RecordingMeta> {
+  const events = parseEvents(await readFile(join(folder, 'events.jsonl'), 'utf8'))
+  const metaEvent = events.find((e) => e.type === 'meta')
+  if (!metaEvent || metaEvent.type !== 'meta') {
+    throw new Error('Recording has no metadata (no frames captured?)')
+  }
+
+  let videoWidth = metaEvent.videoWidth
+  let videoHeight = metaEvent.videoHeight
+  let hasAudio = metaEvent.hasAudio ?? false
+  // Fall back to the last timestamped event if no meta.json duration exists.
+  let durationSec = events.reduce(
+    (max, e) => ('t' in e && typeof e.t === 'number' ? Math.max(max, e.t) : max),
+    0
+  )
+
+  try {
+    const stored = JSON.parse(await readFile(join(folder, 'meta.json'), 'utf8')) as Partial<StoredMeta>
+    if (stored.videoWidth) videoWidth = stored.videoWidth
+    if (stored.videoHeight) videoHeight = stored.videoHeight
+    if (typeof stored.hasAudio === 'boolean') hasAudio = stored.hasAudio
+    if (stored.durationSec) durationSec = stored.durationSec
+  } catch {
+    // No sidecar metadata persisted (older recording); fall back to derived values.
+  }
+
+  return { videoUrl: videoUrlFor(folder), folder, videoWidth, videoHeight, durationSec, hasAudio, events }
+}
+
+/** Summaries of every saved recording, newest first, for the home screen. */
+export async function listRecordings(): Promise<RecordingInfo[]> {
+  const dir = recordingsDir()
+  let entries
+  try {
+    entries = await readdir(dir, { withFileTypes: true })
+  } catch {
+    return []
+  }
+
+  const infos: RecordingInfo[] = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const folder = join(dir, entry.name)
+    if (!existsSync(join(folder, 'screen.mp4'))) continue
+
+    let stored: Partial<StoredMeta> = {}
+    try {
+      stored = JSON.parse(await readFile(join(folder, 'meta.json'), 'utf8')) as Partial<StoredMeta>
+    } catch {
+      // Older recording without meta.json — fill in from filesystem below.
+    }
+
+    // Older recordings have no meta.json: derive the timestamp from the
+    // "rec-<epochMillis>" folder name (falling back to the folder mtime).
+    const stamp = Number(entry.name.replace(/^rec-/, ''))
+    const createdAt = stored.createdAt ?? (Number.isFinite(stamp) ? stamp : statSync(folder).mtimeMs)
+    infos.push({
+      folder,
+      name: stored.name ?? defaultRecordingName(createdAt),
+      createdAt,
+      videoWidth: stored.videoWidth ?? 0,
+      videoHeight: stored.videoHeight ?? 0,
+      durationSec: stored.durationSec ?? 0,
+      hasAudio: stored.hasAudio ?? false,
+      videoUrl: videoUrlFor(folder)
+    })
+  }
+
+  infos.sort((a, b) => b.createdAt - a.createdAt)
+  return infos
+}
+
+/** Delete a saved recording. Refuses paths outside the recordings directory. */
+export async function deleteRecording(folder: string): Promise<boolean> {
+  if (!folder.startsWith(recordingsDir())) return false
+  await rm(folder, { recursive: true, force: true })
+  return true
 }
 
 function buildArgs(folder: string, target: CaptureTarget, excludeWindowId?: number): string[] {
@@ -73,7 +186,8 @@ export class Recorder {
     this.folder = folder
 
     const child = spawn(sidecarPath(), buildArgs(folder, target, excludeWindowId), {
-      stdio: ['pipe', 'pipe', 'pipe']
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: { ...process.env, CAPTURE_SYSTEM_AUDIO: target.systemAudio ? '1' : '0' }
     })
     this.child = child
 
@@ -118,12 +232,27 @@ export class Recorder {
     const meta = events.find((e) => e.type === 'meta')
     if (!meta || meta.type !== 'meta') throw new Error('Recording has no metadata (no frames captured?)')
 
+    const durationSec = status.duration ?? 0
+    const hasAudio = meta.hasAudio ?? false
+
+    const stored: StoredMeta = {
+      name: defaultRecordingName(),
+      createdAt: Date.now(),
+      videoWidth: meta.videoWidth,
+      videoHeight: meta.videoHeight,
+      durationSec,
+      hasAudio
+    }
+    // Persist a summary so the home screen can list this recording later.
+    await writeFile(join(folder, 'meta.json'), JSON.stringify(stored, null, 2)).catch(() => {})
+
     return {
-      videoUrl: 'media://' + encodeURI(join(folder, 'screen.mp4')),
+      videoUrl: videoUrlFor(folder),
       folder,
       videoWidth: meta.videoWidth,
       videoHeight: meta.videoHeight,
-      durationSec: status.duration ?? 0,
+      durationSec,
+      hasAudio,
       events
     }
   }

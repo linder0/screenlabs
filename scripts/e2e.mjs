@@ -50,12 +50,14 @@ const dir = newestRecordingDir()
 console.log('exporting', dir)
 const result = await editor.evaluate(async (folder) => {
   const { analyzeRecording, buildProject } = await import('/src/engine/scene.ts')
+  const { segmentsToRegions } = await import('/src/engine/camera.ts')
   const { exportMp4 } = await import('/src/engine/exporter.ts')
   const { DEFAULT_STYLE } = await import('/src/engine/types.ts')
   const res = await fetch('media://' + encodeURI(folder + '/events.jsonl'))
   const events = (await res.text()).split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l))
   const meta = events.find((e) => e.type === 'meta')
-  const project = buildProject(analyzeRecording(events, 5, meta.videoWidth, meta.videoHeight), 0.6)
+  const analysis = analyzeRecording(events, 5, meta.videoWidth, meta.videoHeight)
+  const project = buildProject(analysis, segmentsToRegions(analysis.segments, 0.6))
   const buffer = await exportMp4({
     project,
     style: DEFAULT_STYLE,

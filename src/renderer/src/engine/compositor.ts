@@ -20,6 +20,11 @@ export function drawScene(
   videoWidth: number,
   videoHeight: number
 ): void {
+  // High-quality resampling: without this the canvas downscales the Retina
+  // recording into the card with a cheap box filter, which reads as "soft".
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+
   fillBackground(ctx, canvasWidth, canvasHeight, style.background)
 
   const layout = computeCardLayout({

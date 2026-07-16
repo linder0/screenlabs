@@ -1,16 +1,46 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, protocol, screen } from 'electron'
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, protocol, screen, shell } from 'electron'
+import { execFileSync } from 'child_process'
 import { createReadStream, statSync } from 'fs'
 import { writeFile } from 'fs/promises'
-import { join } from 'path'
+import { dirname, join } from 'path'
 import type { CaptureRect, CaptureTarget, DisplayInfo } from '@shared/types'
-import { Recorder, listWindows } from './recorder'
+import { Recorder, deleteRecording, listRecordings, listWindows, loadRecordingMeta } from './recorder'
 import { buildMenu } from './menu'
+
+// In dev the process name resolves to "Electron"; force it so the macOS app
+// menu (and About panel) reads "Screen Studio Dupe" like the packaged build.
+app.setName('Screen Studio Dupe')
+
+/**
+ * macOS reports whether it's running under a hypervisor via this sysctl. Inside
+ * a VM, Chromium's GPU-accelerated video decode is flaky and the GPU process
+ * crashes mid-load — which surfaces as "Could not load the recording" even for
+ * perfectly valid files. Detect that so we can fall back to software rendering.
+ */
+function isVirtualMachine(): boolean {
+  if (process.platform !== 'darwin') return false
+  try {
+    return execFileSync('sysctl', ['-n', 'kern.hv_vmm_present'], { encoding: 'utf8' }).trim() === '1'
+  } catch {
+    return false
+  }
+}
+
+// Disable hardware acceleration in environments where the GPU process is
+// unreliable (VMs), or when explicitly forced via SS_DISABLE_GPU=1. Real
+// hardware keeps GPU acceleration for fast canvas compositing/export. This must
+// run before `app.whenReady()`.
+if (process.env.SS_DISABLE_GPU === '1' || isVirtualMachine()) {
+  app.disableHardwareAcceleration()
+}
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'media', privileges: { standard: false, stream: true, bypassCSP: true, supportFetchAPI: true } }
 ])
 
 const recorder = new Recorder()
+/** All open editor windows. The most recently focused one is the "primary". */
+const editorWindows = new Set<BrowserWindow>()
 let editorWindow: BrowserWindow | null = null
 let widgetWindow: BrowserWindow | null = null
 let overlayWindow: BrowserWindow | null = null
@@ -26,22 +56,55 @@ function loadRoute(win: BrowserWindow, hash: string): void {
   }
 }
 
-function createEditorWindow(): void {
-  editorWindow = new BrowserWindow({
+function createEditorWindow({ show = false }: { show?: boolean } = {}): BrowserWindow {
+  const win = new BrowserWindow({
     width: 1280,
     height: 820,
     minWidth: 960,
     minHeight: 640,
     show: false,
     title: 'Screen Studio Dupe',
-    backgroundColor: '#101014',
-    titleBarStyle: 'hiddenInset',
+    backgroundColor: '#09090a',
+    titleBarStyle: 'hidden',
+    // Vertically center the traffic lights within the taller (60px) header.
+    trafficLightPosition: { x: 20, y: 23 },
+    // No native fullscreen — the green button just zooms the window so content
+    // fills the screen while keeping our header + bottom bar.
+    fullscreenable: false,
     webPreferences: { preload, sandbox: false }
   })
-  loadRoute(editorWindow, '')
-  editorWindow.on('closed', () => {
-    editorWindow = null
+  loadRoute(win, '')
+  // Dev-only: surface renderer console output in the terminal so we can see
+  // media/video diagnostics without opening DevTools.
+  if (!app.isPackaged) {
+    win.webContents.on('console-message', (_e, _level, message) => {
+      if (message.startsWith('[video]') || message.startsWith('[media]')) {
+        console.log('[renderer]', message)
+      }
+    })
+  }
+  editorWindows.add(win)
+  editorWindow = win
+  // Track the most recently focused window as the primary target.
+  win.on('focus', () => {
+    editorWindow = win
   })
+  win.on('closed', () => {
+    editorWindows.delete(win)
+    if (editorWindow === win) editorWindow = [...editorWindows].pop() ?? null
+  })
+  if (show) win.once('ready-to-show', () => win.show())
+  return win
+}
+
+/** Ensure there's an editor window to receive a finished recording. */
+function ensureEditorWindow(): BrowserWindow {
+  if (editorWindow && !editorWindow.isDestroyed()) return editorWindow
+  return createEditorWindow()
+}
+
+function anyEditorVisible(): boolean {
+  return [...editorWindows].some((w) => !w.isDestroyed() && w.isVisible())
 }
 
 function positionWidget(win: BrowserWindow): void {
@@ -135,6 +198,7 @@ function handleMediaRequest(request: Request): Response {
   const path = filePath.startsWith('/') ? filePath : '/' + filePath
   const size = statSync(path).size
   const range = request.headers.get('range')
+  console.log('[media]', request.method, 'range=', range ?? 'none', 'size=', size, 'path=', path)
 
   const start = range ? parseInt(/bytes=(\d+)-/.exec(range)?.[1] ?? '0', 10) : 0
   const endMatch = range ? /bytes=\d+-(\d+)/.exec(range)?.[1] : undefined
@@ -152,15 +216,27 @@ function handleMediaRequest(request: Request): Response {
 }
 
 /**
- * Streams a byte range of a file. The video decoder aggressively cancels
- * range requests while seeking, so we tie stream teardown to cancellation and
- * swallow the resulting read errors instead of letting them fault the response.
+ * Streams a byte range of a file with backpressure.
+ *
+ * Reads pause once the consumer's queue is full and resume on `pull()`, so a
+ * single <video> only buffers a chunk or two at a time. This matters because
+ * EditorHome mounts one <video> per recording, so many `media://` streams open
+ * at once; without backpressure each one would buffer its whole range into
+ * memory, and under that load streams fault with PIPELINE_ERROR_READ (the
+ * video element reports "FFmpegDemuxer: data source error").
+ *
+ * The decoder also aggressively cancels range requests while seeking, so we tie
+ * stream teardown to cancellation and swallow the resulting read errors instead
+ * of letting them fault the response.
  */
 function fileStream(path: string, start: number, end: number): ReadableStream<Uint8Array> {
   const nodeStream = createReadStream(path, { start, end })
   return new ReadableStream({
     start(controller) {
-      nodeStream.on('data', (chunk) => controller.enqueue(chunk as Uint8Array))
+      nodeStream.on('data', (chunk) => {
+        controller.enqueue(chunk as Uint8Array)
+        if ((controller.desiredSize ?? 1) <= 0) nodeStream.pause()
+      })
       nodeStream.on('end', () => controller.close())
       nodeStream.on('error', (err) => {
         if ((err as NodeJS.ErrnoException).code === 'ERR_STREAM_PREMATURE_CLOSE') return
@@ -170,6 +246,9 @@ function fileStream(path: string, start: number, end: number): ReadableStream<Ui
           // Controller already closed by a cancel(); nothing to do.
         }
       })
+    },
+    pull() {
+      nodeStream.resume()
     },
     cancel() {
       nodeStream.destroy()
@@ -194,8 +273,9 @@ app.whenReady().then(() => {
   Menu.setApplicationMenu(
     buildMenu({
       newRecording: () => showWidget(),
+      newWindow: () => createEditorWindow({ show: true }),
       startExport: () => editorWindow?.webContents.send('menu:export'),
-      hasEditor: () => editorWindow?.isVisible() ?? false
+      hasEditor: () => anyEditorVisible()
     })
   )
 
@@ -238,15 +318,13 @@ app.whenReady().then(() => {
     globalShortcut.unregister('CommandOrControl+Shift+2')
     const meta = await recorder.stop()
     widgetWindow?.hide()
-    if (!editorWindow) createEditorWindow()
-    editorWindow!.show()
-    editorWindow!.focus()
-    if (editorWindow!.webContents.isLoading()) {
-      editorWindow!.webContents.once('did-finish-load', () =>
-        editorWindow!.webContents.send('recording-loaded', meta)
-      )
+    const win = ensureEditorWindow()
+    win.show()
+    win.focus()
+    if (win.webContents.isLoading()) {
+      win.webContents.once('did-finish-load', () => win.webContents.send('recording-loaded', meta))
     } else {
-      editorWindow!.webContents.send('recording-loaded', meta)
+      win.webContents.send('recording-loaded', meta)
     }
     return meta
   })
@@ -257,6 +335,46 @@ app.whenReady().then(() => {
   })
 
   ipcMain.on('widget:show', () => showWidget())
+
+  ipcMain.handle('recordings:list', () => listRecordings())
+
+  ipcMain.handle('recording:open', async (_e, folder: string) => {
+    try {
+      return await loadRecordingMeta(folder)
+    } catch (err) {
+      console.error('failed to open recording', err)
+      return null
+    }
+  })
+
+  ipcMain.handle('recording:open-dialog', async (e) => {
+    const win = BrowserWindow.fromWebContents(e.sender) ?? ensureEditorWindow()
+    const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+      title: 'Open Recording',
+      buttonLabel: 'Open',
+      properties: ['openFile', 'openDirectory'],
+      filters: [{ name: 'Recording', extensions: ['mp4'] }]
+    })
+    if (canceled || filePaths.length === 0) return null
+    // Accept either the recording folder or its screen.mp4 file.
+    const folder = filePaths[0].endsWith('.mp4') ? dirname(filePaths[0]) : filePaths[0]
+    try {
+      return await loadRecordingMeta(folder)
+    } catch (err) {
+      console.error('failed to open recording', err)
+      return null
+    }
+  })
+
+  ipcMain.handle('recording:delete', (_e, folder: string) => deleteRecording(folder))
+
+  ipcMain.on('editor:new-window', () => {
+    createEditorWindow({ show: true })
+  })
+
+  ipcMain.on('recording:reveal', (_e, folder: string) => {
+    if (folder) void shell.openPath(folder)
+  })
 
   ipcMain.on('widget:resize', (_e, width: number, height: number) => {
     if (!widgetWindow) return
@@ -276,10 +394,13 @@ app.whenReady().then(() => {
     return filePath
   })
 
-  createEditorWindow()
-  createWidgetWindow()
+  // Launch onto the home/start screen; the recorder widget appears on demand.
+  createEditorWindow({ show: true })
 
-  app.on('activate', () => showWidget())
+  app.on('activate', () => {
+    if (editorWindows.size === 0) createEditorWindow({ show: true })
+    else editorWindow?.show()
+  })
 })
 
 app.on('will-quit', () => {
