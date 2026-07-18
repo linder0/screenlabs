@@ -580,9 +580,9 @@ function createNotchWindow(): void {
     skipTaskbar: true,
     // 'panel' applies the non-activating NSPanel style mask at runtime — the
     // only reliable way to float above other apps' native-fullscreen Spaces
-    // (a plain always-on-top window is trapped in its own Space). Note this
-    // also means macOS refuses native file drags into the window, so any
-    // future drop support needs a different approach (e.g. a native module).
+    // (a plain always-on-top window is trapped in its own Space). Native file
+    // drops still land on the pill because the window sits below the system
+    // drag layer (see the always-on-top level note below).
     ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
     backgroundColor: '#00000000',
     webPreferences: { preload, sandbox: false, backgroundThrottling: false }

@@ -18,7 +18,9 @@ const SHADOW_PAD = 80
  *
  * The pill shows the current project (published by the editor). Hovering it
  * expands a panel of the project's media files; clicking the name opens a
- * dropdown to switch projects; clicking the app icon opens the home screen.
+ * dropdown to switch which project the notch previews (without leaving the
+ * notch); clicking the previewed project's name in the panel opens it in the
+ * editor; clicking the app icon opens the home screen.
  */
 export default function NotchHud(): React.JSX.Element {
   const [project, setProject] = useState<NotchProject | null>(null)
@@ -97,9 +99,9 @@ export default function NotchHud(): React.JSX.Element {
   }, [])
 
   // Close the switcher when clicking anywhere outside the pill/dropdown —
-  // elsewhere in the notch window (files panel, padding) via pointerdown, or
-  // outside the window entirely (another app) via blur, since the window is
-  // content-fitted and outside clicks just steal focus.
+  // elsewhere in the notch window (files panel, and the shadow margins, which
+  // the backdrop below makes clickable) via pointerdown, or another app via
+  // blur.
   useEffect(() => {
     if (!menuOpen) return
     const onPointerDown = (e: PointerEvent): void => {
@@ -126,14 +128,35 @@ export default function NotchHud(): React.JSX.Element {
     window.notch.showHome()
   }
 
-  // Always route through the editor; it ignores a folder that's already open,
-  // and the main process shows/focuses the window either way.
+  // Selecting from the dropdown only re-points the notch preview at that
+  // project — it does NOT open the editor. Load the project's snapshot
+  // (name + media) straight from disk so the pill and files panel reflect the
+  // pick while staying in the notch.
+  const selectProject = (folder: string): void => {
+    setMenuOpen(false)
+    void window.projects.open(folder).then((meta) => {
+      if (!meta) return
+      setProject({
+        folder: meta.folder,
+        name: meta.doc.name,
+        files: meta.assets.map((a) => ({
+          id: a.id,
+          name: a.name,
+          kind: a.kind,
+          durationSec: a.durationSec,
+          posterUrl: a.posterUrl ?? null
+        }))
+      })
+    })
+  }
+
+  // Open the currently previewed project in the editor. Always route through
+  // the editor; it ignores a folder that's already open, and the main process
+  // shows/focuses the window either way.
   const openProject = (folder: string): void => {
     setMenuOpen(false)
     window.notch.openProject(folder)
   }
-
-  const openEditor = (): void => window.notch.focusEditor()
 
   // Accept files dropped anywhere on the notch window. Both dragover and drop
   // must be default-prevented for Chromium to accept the drag; the window
@@ -186,6 +209,14 @@ export default function NotchHud(): React.JSX.Element {
 
   return (
     <div className="flex justify-center select-none">
+      {/* While the switcher is open, an interactive full-window backdrop makes
+          the otherwise click-through shadow margins catch clicks, so tapping
+          empty space dismisses the menu (via the outside-click handler above)
+          instead of falling through to the app behind. Tagged data-notch-ui so
+          the cursor poll keeps the window interactive over it; sits below the
+          pill (z-20) and files panel (z-10) so those still receive their own
+          clicks. */}
+      {menuOpen && <div data-notch-ui className="fixed inset-0 z-0" aria-hidden />}
       {/* Content wrapper: the window is sized to exactly this element (measured
           above). Fixed width — wide enough for the files panel plus full
           shadow bleed — so opening the panel only grows the window taller,
@@ -281,7 +312,7 @@ export default function NotchHud(): React.JSX.Element {
                       const current = project?.folder === p.folder
                       return (
                         <NotchRow key={p.folder} index={i}>
-                          <MenuItem onSelect={() => openProject(p.folder)}>
+                          <MenuItem onSelect={() => selectProject(p.folder)}>
                             <span className="min-w-0 flex-1">
                               <span className={cn('block truncate', current ? 'font-semibold' : 'font-medium')}>
                                 {p.name}
@@ -315,10 +346,19 @@ export default function NotchHud(): React.JSX.Element {
               )}
             >
               <div className="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-1">
-                <span className="truncate text-[12px] font-semibold">
-                  {project ? project.name : 'No project open'}
-                </span>
-                <span className="text-[10px] tracking-[0.06em] text-white/40 uppercase">
+                {project ? (
+                  <button
+                    type="button"
+                    onClick={() => openProject(project.folder)}
+                    className="min-w-0 cursor-pointer truncate rounded text-left text-[12px] font-semibold transition-colors hover:text-accent"
+                    title={`${project.name} — open in editor`}
+                  >
+                    {project.name}
+                  </button>
+                ) : (
+                  <span className="truncate text-[12px] font-semibold">No project open</span>
+                )}
+                <span className="shrink-0 text-[10px] tracking-[0.06em] text-white/40 uppercase">
                   {files.length} {files.length === 1 ? 'file' : 'files'}
                 </span>
               </div>
@@ -334,7 +374,7 @@ export default function NotchHud(): React.JSX.Element {
                    just before the second row's thumbnails start. */
                 <div className="grid max-h-[133px] grid-cols-3 gap-2 overflow-y-auto px-3 pt-1 pb-3">
                   {files.map((file) => (
-                    <FileCard key={file.id} file={file} onOpen={openEditor} />
+                    <FileCard key={file.id} file={file} onOpen={() => openProject(project!.folder)} />
                   ))}
                 </div>
               )}
