@@ -4,7 +4,7 @@ import App from './App'
 import './styles.css'
 
 const route = window.location.hash.replace('#', '')
-if (route === 'widget' || route === 'overlay') {
+if (route === 'widget' || route === 'overlay' || route === 'winpick' || route === 'notch') {
   document.body.classList.add('transparent-window')
   document.documentElement.classList.add('transparent-window')
 }

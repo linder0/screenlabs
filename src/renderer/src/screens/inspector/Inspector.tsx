@@ -1,4 +1,6 @@
+import type { ClipDoc } from '@shared/types'
 import type { StyleSettings, ZoomRegion } from '@/engine/types'
+import type { AiController } from '@/util/useAi'
 import { type TabId } from './InspectorTabs'
 import type { SetStyle } from './primitives'
 import { BackgroundPanel } from './panels/BackgroundPanel'
@@ -7,6 +9,7 @@ import { TranscriptPanel } from './panels/TranscriptPanel'
 import { AudioPanel } from './panels/AudioPanel'
 import { CameraPanel } from './panels/CameraPanel'
 import { AnimationPanel } from './panels/AnimationPanel'
+import { AiPanel } from './panels/AiPanel'
 
 export { InspectorTabs } from './InspectorTabs'
 export type { TabId } from './InspectorTabs'
@@ -24,9 +27,13 @@ export interface InspectorProps {
   onUpdateZoom: (id: string, patch: Partial<ZoomRegion>) => void
   onRemoveZoom: (id: string) => void
   onRedetectZooms: () => void
+  selectedClip: ClipDoc | null
+  onSetClipVolume: (clipId: string, volume: number) => void
+  hasWebcam: boolean
+  ai: AiController
 }
 
-/** The right-hand properties panel: renders the active tab's panel inside a card. */
+/** The right-hand properties pane for the active inspector tab. */
 export default function Inspector({
   tab,
   style,
@@ -39,16 +46,22 @@ export default function Inspector({
   onSelectZoom,
   onUpdateZoom,
   onRemoveZoom,
-  onRedetectZooms
+  onRedetectZooms,
+  selectedClip,
+  onSetClipVolume,
+  hasWebcam,
+  ai
 }: InspectorProps): React.JSX.Element {
   const set: SetStyle = (key, value) => onChange({ ...style, [key]: value })
 
   return (
-    <div className="my-5 mr-5 min-h-0 flex-1 overflow-y-auto rounded-xl bg-panel p-5">
+    <div className="min-h-0 flex-1 overflow-y-auto px-editor-edge py-editor-edge">
       {tab === 'background' && <BackgroundPanel style={style} set={set} />}
       {tab === 'cursor' && <CursorPanel style={style} set={set} />}
-      {tab === 'transcript' && <TranscriptPanel />}
-      {tab === 'audio' && <AudioPanel />}
+      {tab === 'transcript' && <TranscriptPanel ai={ai} currentTime={currentTime} onSeek={onSeek} />}
+      {tab === 'audio' && (
+        <AudioPanel style={style} set={set} selectedClip={selectedClip} onSetClipVolume={onSetClipVolume} />
+      )}
       {tab === 'camera' && (
         <CameraPanel
           style={style}
@@ -62,9 +75,11 @@ export default function Inspector({
           onUpdateZoom={onUpdateZoom}
           onRemoveZoom={onRemoveZoom}
           onRedetectZooms={onRedetectZooms}
+          hasWebcam={hasWebcam}
         />
       )}
       {tab === 'animation' && <AnimationPanel />}
+      {tab === 'ai' && <AiPanel ai={ai} />}
     </div>
   )
 }

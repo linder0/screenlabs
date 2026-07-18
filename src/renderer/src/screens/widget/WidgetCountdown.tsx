@@ -1,4 +1,4 @@
-import { WIDGET_BASE, WIDGET_GLASS } from './chrome'
+import { WIDGET_GLASS } from './chrome'
 import { cn } from '@/ui'
 
 export default function WidgetCountdown({
@@ -9,7 +9,7 @@ export default function WidgetCountdown({
   onCancel: () => void
 }): React.JSX.Element {
   return (
-    <div className={cn(WIDGET_BASE, 'flex-col gap-2.5')}>
+    <div className="flex flex-col items-center gap-2.5">
       <div
         className={cn(
           WIDGET_GLASS,
@@ -19,7 +19,7 @@ export default function WidgetCountdown({
         {count === 0 ? 'Go' : count}
       </div>
       <button
-        className="cursor-pointer rounded-lg border-none bg-glass-dim px-3.5 py-[5px] text-[12px] text-fg-dim"
+        className="cursor-pointer rounded-lg border-none bg-glass-dim px-3.5 py-[5px] text-[12px] text-fg-dim hover:text-fg"
         onClick={onCancel}
       >
         Cancel

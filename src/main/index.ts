@@ -1,15 +1,29 @@
-import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, protocol, screen, shell } from 'electron'
+import { app, BrowserWindow, dialog, globalShortcut, ipcMain, Menu, nativeImage, protocol, screen, shell, Tray } from 'electron'
 import { execFileSync } from 'child_process'
-import { createReadStream, statSync } from 'fs'
+import { createReadStream, mkdirSync, statSync } from 'fs'
 import { writeFile } from 'fs/promises'
-import { dirname, join } from 'path'
-import type { CaptureRect, CaptureTarget, DisplayInfo } from '@shared/types'
-import { Recorder, deleteRecording, listRecordings, listWindows, loadRecordingMeta } from './recorder'
+import { dirname, extname, join } from 'path'
+import { Readable } from 'stream'
+import type { AssetKind, CaptureRect, CaptureTarget, ChatMessage, DisplayInfo, NotchProject, OverlayBounds, ProjectDoc, Rect, Transcript, WindowInfo } from '@shared/types'
+import { Recorder, deleteRecording, listAudioApps, listRecordings, listWindows, loadRecordingMeta, watchWindows } from './recorder'
+import * as ai from './ai'
+import * as projects from './projects'
 import { buildMenu } from './menu'
 
 // In dev the process name resolves to "Electron"; force it so the macOS app
 // menu (and About panel) reads "Screen Studio Dupe" like the packaged build.
 app.setName('Screen Studio Dupe')
+
+const isE2E = process.env.SS_E2E_MODE === '1'
+if (isE2E) {
+  // Keep projects, recordings, settings, and caches out of the user's real app
+  // data. A stable path lets the separate E2E scripts share one test session.
+  const root = process.env.SS_E2E_USER_DATA || join(app.getPath('temp'), 'screen-studio-dupe-e2e')
+  const videos = join(root, 'videos')
+  mkdirSync(videos, { recursive: true })
+  app.setPath('userData', root)
+  app.setPath('videos', videos)
+}
 
 /**
  * macOS reports whether it's running under a hypervisor via this sysctl. Inside
@@ -35,7 +49,10 @@ if (process.env.SS_DISABLE_GPU === '1' || isVirtualMachine()) {
 }
 
 protocol.registerSchemesAsPrivileged([
-  { scheme: 'media', privileges: { standard: false, stream: true, bypassCSP: true, supportFetchAPI: true } }
+  {
+    scheme: 'media',
+    privileges: { standard: true, secure: true, stream: true, bypassCSP: true, supportFetchAPI: true }
+  }
 ])
 
 const recorder = new Recorder()
@@ -43,10 +60,38 @@ const recorder = new Recorder()
 const editorWindows = new Set<BrowserWindow>()
 let editorWindow: BrowserWindow | null = null
 let widgetWindow: BrowserWindow | null = null
-let overlayWindow: BrowserWindow | null = null
+let overlayWindows: BrowserWindow[] = []
 let pendingArea: ((rect: CaptureRect | null) => void) | null = null
+let winpickWindows: BrowserWindow[] = []
+let pendingWindowPick: ((win: WindowInfo | null) => void) | null = null
+// Stops the live window-geometry stream feeding the picker overlays.
+let stopWindowWatch: (() => void) | null = null
+// The display each overlay window covers. This is the authoritative origin for
+// converting global window frames into overlay-local coordinates — the
+// renderer's window.screenX and even getBounds() can disagree with where the
+// window actually sits in multi-monitor layouts.
+const overlayDisplays = new Map<BrowserWindow, Electron.Display>()
+// Held in module scope so the macOS menu-bar item isn't garbage-collected.
+let tray: Tray | null = null
+// Top-of-screen notch HUD and the latest project snapshot it renders.
+let notchWindow: BrowserWindow | null = null
+let currentProject: NotchProject | null = null
 
 const preload = join(__dirname, '../preload/index.mjs')
+
+// Dev-only custom Dock icon. In dev the app runs as raw Electron (Dock shows
+// the default Electron icon); the packaged build gets its icon from
+// build/icon.icns via electron-builder. Setting it once at whenReady can be
+// clobbered by the OS applying the default icon a moment later, so we reassert
+// it after windows appear and on activate.
+const dockIconImage =
+  process.platform === 'darwin' ? nativeImage.createFromPath(join(__dirname, '../../build/icon.png')) : null
+
+function applyDockIcon(): void {
+  if (process.platform === 'darwin' && !app.isPackaged && dockIconImage && !dockIconImage.isEmpty()) {
+    app.dock?.setIcon(dockIconImage)
+  }
+}
 
 function loadRoute(win: BrowserWindow, hash: string): void {
   if (process.env.ELECTRON_RENDERER_URL) {
@@ -57,21 +102,30 @@ function loadRoute(win: BrowserWindow, hash: string): void {
 }
 
 function createEditorWindow({ show = false }: { show?: boolean } = {}): BrowserWindow {
+  // Fill the work area — sandwiched between the macOS menu bar and the Dock —
+  // rather than opening a native fullscreen Space. The home screen keeps
+  // fullscreen disabled; the renderer re-enables it while a project editor is
+  // open (see window:set-fullscreenable).
+  const area = screen.getPrimaryDisplay().workArea
   const win = new BrowserWindow({
-    width: 1280,
-    height: 820,
-    minWidth: 960,
-    minHeight: 640,
+    x: area.x,
+    y: area.y,
+    width: area.width,
+    height: area.height,
+    // Large enough that the editor layout (media panel + preview + inspector +
+    // timeline) never collapses into overlapping chrome.
+    minWidth: 1160,
+    minHeight: 720,
     show: false,
     title: 'Screen Studio Dupe',
     backgroundColor: '#09090a',
     titleBarStyle: 'hidden',
     // Vertically center the traffic lights within the taller (60px) header.
     trafficLightPosition: { x: 20, y: 23 },
-    // No native fullscreen — the green button just zooms the window so content
-    // fills the screen while keeping our header + bottom bar.
     fullscreenable: false,
-    webPreferences: { preload, sandbox: false }
+    // Keep rAF/timers alive when occluded: the playback engine and exporter
+    // run on the render loop, and macOS occlusion would freeze them mid-play.
+    webPreferences: { preload, sandbox: false, backgroundThrottling: false }
   })
   loadRoute(win, '')
   // Dev-only: surface renderer console output in the terminal so we can see
@@ -89,11 +143,22 @@ function createEditorWindow({ show = false }: { show?: boolean } = {}): BrowserW
   win.on('focus', () => {
     editorWindow = win
   })
+  win.on('enter-full-screen', () => win.webContents.send('window:fullscreen-changed', true))
+  win.on('leave-full-screen', () => win.webContents.send('window:fullscreen-changed', false))
   win.on('closed', () => {
     editorWindows.delete(win)
+    hiddenForRecording.delete(win)
     if (editorWindow === win) editorWindow = [...editorWindows].pop() ?? null
   })
-  if (show) win.once('ready-to-show', () => win.show())
+  // Reassert the Dock icon once a window exists — setting it only at startup can
+  // be overridden by the OS applying the default icon a beat later.
+  win.once('ready-to-show', () => {
+    applyDockIcon()
+    if (show && !isE2E) {
+      win.show()
+      win.focus()
+    }
+  })
   return win
 }
 
@@ -103,38 +168,121 @@ function ensureEditorWindow(): BrowserWindow {
   return createEditorWindow()
 }
 
+/** The active editor window if one exists (never creates one), preferring the
+ * most-recently-focused. Used to route notch actions to an already-open editor. */
+function existingEditorWindow(): BrowserWindow | undefined {
+  if (editorWindow && !editorWindow.isDestroyed()) return editorWindow
+  return [...editorWindows].find((w) => !w.isDestroyed())
+}
+
 function anyEditorVisible(): boolean {
   return [...editorWindows].some((w) => !w.isDestroyed() && w.isVisible())
 }
 
-function positionWidget(win: BrowserWindow): void {
+/** Editor windows hidden while a capture runs, with the state to restore. */
+const hiddenForRecording = new Map<BrowserWindow, { wasFullScreen: boolean }>()
+
+function exitFullScreen(win: BrowserWindow): Promise<void> {
+  if (!win.isFullScreen()) return Promise.resolve()
+  return new Promise((resolve) => {
+    // Don't hang recording start if the transition event never fires.
+    const timer = setTimeout(resolve, 1500)
+    win.once('leave-full-screen', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+    win.setFullScreen(false)
+  })
+}
+
+/**
+ * Hide every visible editor window before capture begins. macOS cannot hide a
+ * native-fullscreen window — its Space stays on screen and bleeds into the
+ * recording — so fullscreen windows leave fullscreen first and get restored
+ * when the recording ends.
+ */
+async function hideEditorsForRecording(): Promise<void> {
+  // The notch HUD floats on top of everything and would otherwise bleed into a
+  // display capture; hide it for the duration of the recording.
+  if (notchWindow && !notchWindow.isDestroyed()) notchWindow.hide()
+  for (const win of editorWindows) {
+    if (win.isDestroyed() || !win.isVisible()) continue
+    const wasFullScreen = win.isFullScreen()
+    if (wasFullScreen) await exitFullScreen(win)
+    win.hide()
+    hiddenForRecording.set(win, { wasFullScreen })
+  }
+}
+
+function restoreEditorsAfterRecording(): void {
+  for (const [win, state] of hiddenForRecording) {
+    if (!win.isDestroyed()) {
+      win.show()
+      if (state.wasFullScreen) win.setFullScreen(true)
+    }
+  }
+  hiddenForRecording.clear()
+  if (notchWindow && !notchWindow.isDestroyed() && !isE2E) notchWindow.show()
+}
+
+/** Bottom-center the widget above the Dock for a given content size. */
+function widgetBounds(width: number, height: number): { x: number; y: number; width: number; height: number } {
   const area = screen.getPrimaryDisplay().workArea
+  return {
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: Math.round(area.y + area.height - height - 24),
+    width,
+    height
+  }
+}
+
+function positionWidget(win: BrowserWindow): void {
   const [w, h] = win.getSize()
-  win.setPosition(Math.round(area.x + (area.width - w) / 2), Math.round(area.y + area.height - h - 24))
+  win.setBounds(widgetBounds(w, h))
 }
 
 function createWidgetWindow(): void {
   widgetWindow = new BrowserWindow({
-    width: 720,
-    height: 72,
+    // Fixed, generously-sized canvas: the island sits at the bottom and its
+    // dropdowns render as popovers layered over the empty space above, so no
+    // window resize (and no resize flicker) happens when a menu opens. The
+    // empty area is made click-through (below) so it doesn't block other apps.
+    width: 900,
+    height: 640,
     resizable: false,
     frame: false,
+    // NSPanel is the macOS window class intended for floating controls. Unlike
+    // a normal BrowserWindow it can join and remain above native fullscreen
+    // Spaces without activating the app underneath it.
+    type: process.platform === 'darwin' ? 'panel' : undefined,
     transparent: true,
-    hasShadow: true,
-    alwaysOnTop: true,
+    // The island draws its own CSS shadow; the native window shadow would be
+    // redundant and gets recomputed on every resize, causing flicker.
+    hasShadow: false,
+    alwaysOnTop: !isE2E,
     fullscreenable: false,
     maximizable: false,
     minimizable: false,
     skipTaskbar: true,
     backgroundColor: '#00000000',
-    webPreferences: { preload, sandbox: false }
+    webPreferences: { preload, sandbox: false, backgroundThrottling: false }
   })
-  widgetWindow.setAlwaysOnTop(true, 'floating')
-  widgetWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  if (!isE2E) {
+    widgetWindow.setAlwaysOnTop(true, process.platform === 'darwin' ? 'screen-saver' : 'floating')
+    widgetWindow.setVisibleOnAllWorkspaces(true, {
+      visibleOnFullScreen: true,
+      skipTransformProcessType: process.platform === 'darwin'
+    })
+  }
+  // Start click-through; the renderer flips this on while the pointer is over
+  // the island or an open menu (forward:true keeps mousemove flowing so it can
+  // detect that). Without this the large transparent canvas would eat clicks
+  // meant for apps behind it.
+  widgetWindow.setIgnoreMouseEvents(true, { forward: true })
   loadRoute(widgetWindow, 'widget')
   widgetWindow.once('ready-to-show', () => {
     positionWidget(widgetWindow!)
-    widgetWindow!.show()
+    if (!isE2E) widgetWindow!.show()
   })
   widgetWindow.on('closed', () => {
     widgetWindow = null
@@ -142,8 +290,17 @@ function createWidgetWindow(): void {
 }
 
 function showWidget(): void {
+  // Entering recording mode should leave only the island on screen: hide the
+  // home/editor windows (the ✕ on the island re-shows one via widget:hide).
+  // Fullscreen editors are left alone here — macOS can't hide a fullscreen
+  // Space cleanly, so those are handled at recording:start instead.
+  if (!isE2E) {
+    for (const win of editorWindows) {
+      if (!win.isDestroyed() && win.isVisible() && !win.isFullScreen()) win.hide()
+    }
+  }
   if (!widgetWindow) createWidgetWindow()
-  else {
+  else if (!isE2E) {
     widgetWindow.show()
     widgetWindow.focus()
   }
@@ -160,11 +317,14 @@ function windowCgId(win: BrowserWindow): number | undefined {
   }
 }
 
-function showAreaOverlay(): Promise<CaptureRect | null> {
-  return new Promise((resolve) => {
-    pendingArea = resolve
-    const display = screen.getPrimaryDisplay()
-    overlayWindow = new BrowserWindow({
+/**
+ * One transparent, always-on-top overlay per display (a single window spanning
+ * all displays drifts on macOS when scale factors differ — electron#52064).
+ * `onClosed` fires for each window as it closes.
+ */
+function createOverlayWindows(route: string, onClosed: (win: BrowserWindow) => void): BrowserWindow[] {
+  return screen.getAllDisplays().map((display, index) => {
+    const win = new BrowserWindow({
       x: display.bounds.x,
       y: display.bounds.y,
       width: display.bounds.width,
@@ -175,16 +335,45 @@ function showAreaOverlay(): Promise<CaptureRect | null> {
       alwaysOnTop: true,
       enableLargerThanScreen: true,
       skipTaskbar: true,
+      // Deliver the first click to the page even when the (inactive) overlay
+      // isn't the key window — otherwise macOS eats the click just to activate
+      // it and the user's window selection never registers.
+      acceptFirstMouse: true,
       backgroundColor: '#00000000',
       webPreferences: { preload, sandbox: false }
     })
-    overlayWindow.setAlwaysOnTop(true, 'screen-saver')
-    overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
-    loadRoute(overlayWindow, 'overlay')
-    overlayWindow.once('ready-to-show', () => overlayWindow?.show())
-    overlayWindow.on('closed', () => {
-      overlayWindow = null
-      if (pendingArea) {
+    win.setAlwaysOnTop(true, 'screen-saver')
+    win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+    overlayDisplays.set(win, display)
+    loadRoute(win, route)
+    win.once('ready-to-show', () => {
+      win.show()
+      // Focus one overlay so its renderer receives key events (Esc to cancel).
+      if (index === 0) win.focus()
+    })
+    win.on('closed', () => {
+      overlayDisplays.delete(win)
+      onClosed(win)
+    })
+    return win
+  })
+}
+
+function closeOverlayWindows(wins: BrowserWindow[]): void {
+  for (const win of wins) {
+    if (!win.isDestroyed()) win.close()
+  }
+}
+
+function showAreaOverlay(): Promise<CaptureRect | null> {
+  if (isE2E) return Promise.resolve(null)
+  if (overlayWindows.length > 0) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    pendingArea = resolve
+    overlayWindows = createOverlayWindows('overlay', (win) => {
+      overlayWindows = overlayWindows.filter((w) => w !== win)
+      // Resolve null once every overlay is gone and nothing was submitted.
+      if (overlayWindows.length === 0 && pendingArea) {
         pendingArea(null)
         pendingArea = null
       }
@@ -192,78 +381,263 @@ function showAreaOverlay(): Promise<CaptureRect | null> {
   })
 }
 
-/** Serve local files to <video> with HTTP Range support so seeking works. */
-function handleMediaRequest(request: Request): Response {
-  const filePath = decodeURIComponent(new URL(request.url).pathname || request.url.slice('media://'.length))
+/**
+ * Transparent overlays (one per display) that let the user hover over
+ * on-screen windows and click one to record. While open, a single long-lived
+ * sidecar streams window-geometry updates that are pushed to every overlay, so
+ * the highlight tracks moving/opening/closing windows in near real time.
+ */
+function showWindowPickOverlay(): Promise<WindowInfo | null> {
+  if (isE2E) return Promise.resolve(null)
+  if (winpickWindows.length > 0) return Promise.resolve(null)
+  return new Promise((resolve) => {
+    pendingWindowPick = resolve
+    const ownPid = process.pid
+    stopWindowWatch = watchWindows((wins) => {
+      // Normal app windows only (layer 0), and never our own overlays/editor.
+      const pickable = wins.filter((w) => w.pid !== ownPid && w.layer === 0)
+      for (const win of winpickWindows) {
+        if (!win.isDestroyed()) win.webContents.send('winpick:windows', pickable)
+      }
+    })
+    winpickWindows = createOverlayWindows('winpick', (win) => {
+      winpickWindows = winpickWindows.filter((w) => w !== win)
+      if (winpickWindows.length === 0) {
+        stopWindowWatch?.()
+        stopWindowWatch = null
+        if (pendingWindowPick) {
+          pendingWindowPick(null)
+          pendingWindowPick = null
+        }
+      }
+    })
+  })
+}
+
+const MEDIA_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg'
+}
+
+/** Serve local files to <video>/<img> with HTTP Range support so seeking works. */
+async function handleMediaRequest(request: Request): Promise<Response> {
+  const url = new URL(request.url)
+  if (url.hostname !== 'local') return new Response('invalid media URL', { status: 400 })
+  const filePath = decodeURIComponent(url.pathname)
   const path = filePath.startsWith('/') ? filePath : '/' + filePath
   const size = statSync(path).size
   const range = request.headers.get('range')
   console.log('[media]', request.method, 'range=', range ?? 'none', 'size=', size, 'path=', path)
 
-  const start = range ? parseInt(/bytes=(\d+)-/.exec(range)?.[1] ?? '0', 10) : 0
-  const endMatch = range ? /bytes=\d+-(\d+)/.exec(range)?.[1] : undefined
-  const end = endMatch ? parseInt(endMatch, 10) : size - 1
+  let start = 0
+  let end = size - 1
+  if (range) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim())
+    if (!match || (!match[1] && !match[2])) {
+      return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } })
+    }
+    if (!match[1]) {
+      const suffixLength = Math.min(Number(match[2]), size)
+      start = size - suffixLength
+    } else {
+      start = Number(match[1])
+      if (match[2]) end = Math.min(Number(match[2]), size - 1)
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= size || end < start) {
+      return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } })
+    }
+  }
 
   return new Response(fileStream(path, start, end), {
     status: range ? 206 : 200,
     headers: {
-      'Content-Type': 'video/mp4',
+      'Content-Type': MEDIA_MIME[extname(path).toLowerCase()] ?? 'application/octet-stream',
       'Content-Length': String(end - start + 1),
       'Accept-Ranges': 'bytes',
+      // Never cache: a cached partial response served for a different range
+      // makes the demuxer fail instantly with PIPELINE_ERROR_READ.
+      'Cache-Control': 'no-store',
       ...(range ? { 'Content-Range': `bytes ${start}-${end}/${size}` } : {})
     }
   })
 }
 
 /**
- * Streams a byte range of a file with backpressure.
- *
- * Reads pause once the consumer's queue is full and resume on `pull()`, so a
- * single <video> only buffers a chunk or two at a time. This matters because
- * EditorHome mounts one <video> per recording, so many `media://` streams open
- * at once; without backpressure each one would buffer its whole range into
- * memory, and under that load streams fault with PIPELINE_ERROR_READ (the
- * video element reports "FFmpegDemuxer: data source error").
- *
- * The decoder also aggressively cancels range requests while seeking, so we tie
- * stream teardown to cancellation and swallow the resulting read errors instead
- * of letting them fault the response.
+ * Adapt a Node file stream to the web stream expected by protocol.handle().
+ * Node's built-in adapter coordinates backpressure and propagates cancellation
+ * to the file descriptor without the pause/resume race of a hand-rolled bridge.
  */
 function fileStream(path: string, start: number, end: number): ReadableStream<Uint8Array> {
-  const nodeStream = createReadStream(path, { start, end })
-  return new ReadableStream({
-    start(controller) {
-      nodeStream.on('data', (chunk) => {
-        controller.enqueue(chunk as Uint8Array)
-        if ((controller.desiredSize ?? 1) <= 0) nodeStream.pause()
-      })
-      nodeStream.on('end', () => controller.close())
-      nodeStream.on('error', (err) => {
-        if ((err as NodeJS.ErrnoException).code === 'ERR_STREAM_PREMATURE_CLOSE') return
-        try {
-          controller.error(err)
-        } catch {
-          // Controller already closed by a cancel(); nothing to do.
-        }
-      })
-    },
-    pull() {
-      nodeStream.resume()
-    },
-    cancel() {
-      nodeStream.destroy()
-    }
-  })
+  return Readable.toWeb(createReadStream(path, { start, end })) as ReadableStream<Uint8Array>
 }
 
 function sendToWidget(channel: string, ...args: unknown[]): void {
   widgetWindow?.webContents.send(channel, ...args)
 }
 
+/**
+ * macOS menu-bar (status bar) item. Uses a template image so the system tints
+ * the glyph for light/dark menu bars. In dev the images live in build/; the
+ * packaged build ships them via extraResources into Contents/Resources.
+ */
+function createTray(): void {
+  if (tray) return
+  const base = app.isPackaged ? process.resourcesPath : join(__dirname, '../../build')
+  const icon = nativeImage.createFromPath(join(base, 'trayTemplate.png'))
+  if (icon.isEmpty()) return
+  icon.setTemplateImage(true)
+  tray = new Tray(icon)
+  tray.setToolTip('Screen Studio Dupe')
+  tray.setContextMenu(
+    Menu.buildFromTemplate([
+      { label: 'New Recording…', click: () => showWidget() },
+      { label: 'New Window', click: () => createEditorWindow({ show: true }) },
+      { type: 'separator' },
+      { label: 'Quit Screen Studio Dupe', role: 'quit' }
+    ])
+  )
+  // Left-click opens the recorder widget directly.
+  tray.on('click', () => showWidget())
+}
+
+// The notch window is sized to fit its content (pill + panels, plus a generous
+// transparent shadow margin the renderer bakes in) and recentered at the top of
+// the primary display. The shadow margin doesn't block clicks: the window is
+// click-through except while the cursor is inside one of the interactive UI
+// rects the renderer publishes (see the cursor poll below).
+// The defaults only cover the first paint; the renderer reports its real
+// content size via notch:resize immediately after mounting.
+const NOTCH_DEFAULT_WIDTH = 360
+const NOTCH_DEFAULT_HEIGHT = 120
+
+// Window-relative rects of the notch's interactive UI (pill, files panel, open
+// dropdown), published by the renderer whenever layout changes.
+let notchUiRects: Rect[] = []
+let notchInteractive = false
+
+// Toggle click-through by polling the cursor against the published UI rects.
+// Polling (instead of hit-testing forwarded mousemove in the renderer, as the
+// recorder island does) is deliberate: no mouse events reach the window during
+// a native file drag, but reading the cursor position still works, so drags
+// can land on the pill.
+function pollNotchCursor(): void {
+  if (!notchWindow || notchWindow.isDestroyed() || !notchWindow.isVisible()) return
+  const pt = screen.getCursorScreenPoint()
+  const wb = notchWindow.getBounds()
+  const inside = notchUiRects.some(
+    (r) =>
+      pt.x >= wb.x + r.x && pt.x < wb.x + r.x + r.width && pt.y >= wb.y + r.y && pt.y < wb.y + r.y + r.height
+  )
+  if (inside === notchInteractive) return
+  notchInteractive = inside
+  notchWindow.setIgnoreMouseEvents(!inside, { forward: true })
+}
+
+function positionNotch(width: number, height: number): void {
+  if (!notchWindow || notchWindow.isDestroyed()) return
+  const area = screen.getPrimaryDisplay().bounds
+  notchWindow.setBounds({
+    x: Math.round(area.x + (area.width - width) / 2),
+    y: area.y,
+    width,
+    height
+  })
+}
+
+/**
+ * The notch HUD: a frameless, transparent, always-on-top window pinned to the
+ * top-center of the primary display (around the MacBook camera notch). It's
+ * sized to hug its content so the interactive area is just the pill/panels; the
+ * renderer reports its size via `notch:resize`. It surfaces the current
+ * project's media files and offers a project switcher.
+ */
+function createNotchWindow(): void {
+  if (notchWindow || isE2E) return
+  const area = screen.getPrimaryDisplay().bounds
+  notchWindow = new BrowserWindow({
+    x: Math.round(area.x + (area.width - NOTCH_DEFAULT_WIDTH) / 2),
+    y: area.y,
+    width: NOTCH_DEFAULT_WIDTH,
+    height: NOTCH_DEFAULT_HEIGHT,
+    frame: false,
+    transparent: true,
+    hasShadow: false,
+    resizable: false,
+    movable: false,
+    alwaysOnTop: true,
+    fullscreenable: false,
+    maximizable: false,
+    minimizable: false,
+    skipTaskbar: true,
+    // 'panel' applies the non-activating NSPanel style mask at runtime — the
+    // only reliable way to float above other apps' native-fullscreen Spaces
+    // (a plain always-on-top window is trapped in its own Space). Note this
+    // also means macOS refuses native file drags into the window, so any
+    // future drop support needs a different approach (e.g. a native module).
+    ...(process.platform === 'darwin' ? { type: 'panel' as const } : {}),
+    backgroundColor: '#00000000',
+    webPreferences: { preload, sandbox: false, backgroundThrottling: false }
+  })
+  // 'pop-up-menu' (macOS level 101) floats above the Dock, menu bar, and other
+  // apps — but stays BELOW the system drag layer (kCGDraggingWindowLevel=500).
+  // That is what makes the pill a valid file-drop target: the window server
+  // hit-tests drags against windows under the drag ghost, so a window above
+  // level 500 (e.g. 'screen-saver'=1000) can never receive a drop, and the
+  // ghost visibly slides underneath it. The collection-behavior options let it
+  // join every Space without changing our process type.
+  notchWindow.setAlwaysOnTop(true, process.platform === 'darwin' ? 'pop-up-menu' : 'floating')
+  notchWindow.setVisibleOnAllWorkspaces(true, {
+    visibleOnFullScreen: true,
+    skipTransformProcessType: process.platform === 'darwin'
+  })
+  // Click-through until the cursor poll finds the pointer over the UI, so the
+  // shadow margin around the pill/panels never eats clicks meant for apps
+  // behind. forward:true keeps mousemove flowing for the renderer's hover UI.
+  notchWindow.setIgnoreMouseEvents(true, { forward: true })
+  notchInteractive = false
+  const cursorPoll = setInterval(pollNotchCursor, 100)
+  loadRoute(notchWindow, 'notch')
+  notchWindow.once('ready-to-show', () => {
+    notchWindow?.show()
+    // Re-assert after show so the level/collection behavior sticks over other
+    // apps and fullscreen Spaces (setting it only pre-show can be dropped).
+    notchWindow?.setAlwaysOnTop(true, process.platform === 'darwin' ? 'pop-up-menu' : 'floating')
+  })
+  notchWindow.on('closed', () => {
+    clearInterval(cursorPoll)
+    notchWindow = null
+  })
+}
+
 app.whenReady().then(() => {
-  protocol.handle('media', (request) => {
+  if (isE2E && process.platform === 'darwin') {
+    app.setActivationPolicy('accessory')
+    app.dock?.hide()
+  }
+
+  // In dev the app runs as raw Electron, so the Dock shows the default Electron
+  // icon; the packaged build gets its icon from build/icon.icns via
+  // electron-builder. Set it manually so dev matches the shipped app.
+  applyDockIcon()
+
+  // Add the menu-bar (status bar) item. Skipped in E2E, which runs headless.
+  if (!isE2E) createTray()
+
+  // The top-of-screen notch HUD (project files). Skipped in E2E.
+  if (!isE2E) createNotchWindow()
+
+  protocol.handle('media', async (request) => {
     try {
-      return handleMediaRequest(request)
+      return await handleMediaRequest(request)
     } catch (err) {
       console.error('media protocol error', err)
       return new Response('not found', { status: 404 })
@@ -274,14 +648,18 @@ app.whenReady().then(() => {
     buildMenu({
       newRecording: () => showWidget(),
       newWindow: () => createEditorWindow({ show: true }),
+      undo: () => editorWindow?.webContents.send('menu:history', 'undo'),
+      redo: () => editorWindow?.webContents.send('menu:history', 'redo'),
       startExport: () => editorWindow?.webContents.send('menu:export'),
       hasEditor: () => anyEditorVisible()
     })
   )
 
   recorder.onError = (message) => {
+    globalShortcut.unregister('CommandOrControl+Shift+2')
+    restoreEditorsAfterRecording()
     sendToWidget('recording-error', message)
-    widgetWindow?.show()
+    if (!isE2E) widgetWindow?.show()
   }
 
   ipcMain.handle('displays:list', (): DisplayInfo[] => {
@@ -297,21 +675,65 @@ app.whenReady().then(() => {
 
   ipcMain.handle('windows:list', () => listWindows())
 
+  ipcMain.handle('audio:list-apps', () => listAudioApps())
+
   ipcMain.handle('area:select', () => showAreaOverlay())
+
+  ipcMain.handle('window:select', () => showWindowPickOverlay())
+
+  ipcMain.handle('winpick:list', async () => {
+    // Exclude our own windows by owning PID. All our BrowserWindows (recorder
+    // island, overlay, editor, notch) belong to this process, so filtering on
+    // process.pid reliably drops them — the previous media-source-id match
+    // could miss a window (e.g. the transparent overlay/island), leaving it in
+    // front of the list so the picker hit-tested it instead of the real window.
+    const ownPid = process.pid
+    // Normal app windows only: layer 0 excludes the Dock, menu bar, and other
+    // system chrome that shouldn't be hover-pickable.
+    return (await listWindows()).filter((w) => w.pid !== ownPid && w.layer === 0)
+  })
+
+  ipcMain.on('winpick:submit', (_e, win: WindowInfo | null) => {
+    if (pendingWindowPick) {
+      pendingWindowPick(win)
+      pendingWindowPick = null
+    }
+    closeOverlayWindows(winpickWindows)
+  })
 
   ipcMain.on('area:submit', (_e, rect: CaptureRect | null) => {
     if (pendingArea) {
       pendingArea(rect)
       pendingArea = null
     }
-    overlayWindow?.close()
+    closeOverlayWindows(overlayWindows)
+  })
+
+  // Global-screen bounds of the display the calling overlay covers. We return
+  // the display bounds we placed the window on (not getBounds()/screenX, which
+  // can be wrong in multi-monitor layouts), so the renderer can convert the
+  // sidecar's global window frames into overlay-local coordinates exactly.
+  ipcMain.handle('overlay:bounds', (e): OverlayBounds => {
+    const win = BrowserWindow.fromWebContents(e.sender)
+    const display = (win && overlayDisplays.get(win)) ?? screen.getPrimaryDisplay()
+    const b = display.bounds
+    return { x: b.x, y: b.y, width: b.width, height: b.height, displayId: display.id }
   })
 
   ipcMain.handle('recording:start', async (_e, target: CaptureTarget) => {
     const exclude = widgetWindow ? windowCgId(widgetWindow) : undefined
-    await recorder.start(target, target.mode === 'window' ? undefined : exclude)
-    editorWindow?.hide()
-    globalShortcut.register('CommandOrControl+Shift+2', () => sendToWidget('stop-requested'))
+    // Hide the editor before frames start flowing so it never appears in the
+    // capture (hiding needs to finish first when the window is fullscreen).
+    if (!isE2E) await hideEditorsForRecording()
+    try {
+      await recorder.start(target, target.mode === 'window' ? undefined : exclude)
+    } catch (err) {
+      restoreEditorsAfterRecording()
+      throw err
+    }
+    if (!isE2E) {
+      globalShortcut.register('CommandOrControl+Shift+2', () => sendToWidget('stop-requested'))
+    }
   })
 
   ipcMain.handle('recording:stop', async () => {
@@ -319,8 +741,12 @@ app.whenReady().then(() => {
     const meta = await recorder.stop()
     widgetWindow?.hide()
     const win = ensureEditorWindow()
-    win.show()
-    win.focus()
+    restoreEditorsAfterRecording()
+    if (!isE2E) {
+      if (win.isMinimized()) win.restore()
+      win.show()
+      win.focus()
+    }
     if (win.webContents.isLoading()) {
       win.webContents.once('did-finish-load', () => win.webContents.send('recording-loaded', meta))
     } else {
@@ -332,9 +758,21 @@ app.whenReady().then(() => {
   ipcMain.handle('recording:cancel', () => {
     globalShortcut.unregister('CommandOrControl+Shift+2')
     recorder.kill()
+    restoreEditorsAfterRecording()
   })
 
   ipcMain.on('widget:show', () => showWidget())
+
+  ipcMain.on('widget:hide', () => {
+    widgetWindow?.hide()
+    if (isE2E) return
+    // Dismissing the widget should hand the user back their editor.
+    if (!anyEditorVisible()) {
+      const win = ensureEditorWindow()
+      if (win.isMinimized()) win.restore()
+      win.show()
+    }
+  })
 
   ipcMain.handle('recordings:list', () => listRecordings())
 
@@ -372,15 +810,156 @@ app.whenReady().then(() => {
     createEditorWindow({ show: true })
   })
 
+  ipcMain.handle('window:is-fullscreen', (e) => BrowserWindow.fromWebContents(e.sender)?.isFullScreen() ?? false)
+
+  // The home screen stays sandwiched in the work area (no fullscreen); the
+  // project editor may enter a fullscreen Space.
+  ipcMain.on('window:set-fullscreenable', (e, allowed: boolean) => {
+    const win = BrowserWindow.fromWebContents(e.sender)
+    if (!win) return
+    if (!allowed && win.isFullScreen()) {
+      win.once('leave-full-screen', () => win.setFullScreenable(false))
+      win.setFullScreen(false)
+      return
+    }
+    win.setFullScreenable(allowed)
+  })
+
   ipcMain.on('recording:reveal', (_e, folder: string) => {
     if (folder) void shell.openPath(folder)
   })
 
-  ipcMain.on('widget:resize', (_e, width: number, height: number) => {
-    if (!widgetWindow) return
-    widgetWindow.setSize(Math.round(width), Math.round(height))
-    positionWidget(widgetWindow)
+  ipcMain.on('widget:set-interactive', (_e, interactive: boolean) => {
+    // Toggle click-through: interactive while the pointer is over the island or
+    // an open menu, click-through everywhere else so the empty canvas doesn't
+    // block apps behind it.
+    widgetWindow?.setIgnoreMouseEvents(!interactive, { forward: true })
   })
+
+  // --- Notch HUD ------------------------------------------------------------
+
+  ipcMain.on('notch:resize', (_e, width: number, height: number) => {
+    if (!Number.isFinite(width) || !Number.isFinite(height)) return
+    positionNotch(Math.max(1, Math.ceil(width)), Math.max(1, Math.ceil(height)))
+  })
+
+  ipcMain.on('notch:ui-rects', (_e, rects: Rect[]) => {
+    notchUiRects = Array.isArray(rects) ? rects : []
+    // Re-evaluate immediately so a panel appearing under a stationary cursor
+    // becomes clickable without waiting for the next poll tick.
+    pollNotchCursor()
+  })
+
+  ipcMain.handle('notch:get-project', () => currentProject)
+
+  // The editor publishes its current project (or null when closed). Keep the
+  // latest snapshot so a freshly-loaded notch window can pull it on mount.
+  ipcMain.on('notch:update', (_e, project: NotchProject | null) => {
+    currentProject = project
+    notchWindow?.webContents.send('notch:project', project)
+  })
+
+  ipcMain.on('notch:focus-editor', () => {
+    const win = existingEditorWindow()
+    if (!win) return
+    if (win.isMinimized()) win.restore()
+    win.show()
+    win.focus()
+  })
+
+  /** Bring an editor window forward and route it to a target view. */
+  const routeEditor = (channel: 'editor:open-project' | 'editor:open-home', folder?: string): void => {
+    const win = ensureEditorWindow()
+    if (win.isMinimized()) win.restore()
+    if (!isE2E) {
+      win.show()
+      win.focus()
+    }
+    if (win.webContents.isLoading()) {
+      win.webContents.once('did-finish-load', () => win.webContents.send(channel, folder))
+    } else {
+      win.webContents.send(channel, folder)
+    }
+  }
+
+  ipcMain.on('notch:open-project', (_e, folder: string) => routeEditor('editor:open-project', folder))
+
+  ipcMain.on('notch:show-home', () => routeEditor('editor:open-home'))
+
+  // Files dropped on the notch pill import into the project the editor already
+  // has open — the editor owns the in-memory doc, so it (not the notch) must
+  // perform the import or the new assets would be lost on the next save.
+  ipcMain.on('notch:import-files', (_e, paths: string[]) => {
+    if (!Array.isArray(paths) || paths.length === 0) return
+    existingEditorWindow()?.webContents.send('editor:import-files', paths)
+  })
+
+  // --- Projects -------------------------------------------------------------
+
+  ipcMain.handle('projects:list', () => projects.listProjects())
+  ipcMain.handle('project:create', (_e, options?: { name?: string; recordingFolder?: string }) =>
+    projects.createProject(options)
+  )
+  ipcMain.handle('project:open', (_e, folder: string) => projects.openProject(folder))
+  ipcMain.handle('project:open-for-recording', (_e, recordingFolder: string) =>
+    projects.openOrCreateForRecording(recordingFolder)
+  )
+  ipcMain.handle('project:save', (_e, folder: string, doc: ProjectDoc) => projects.saveProject(folder, doc))
+  ipcMain.handle('project:delete', (_e, folder: string) => projects.deleteProject(folder))
+  ipcMain.handle('project:delete-assets', (_e, folder: string, assetIds: string[]) =>
+    projects.deleteProjectAssets(folder, assetIds)
+  )
+  ipcMain.handle('project:import-files', (_e, folder: string, paths: string[]) =>
+    projects.importMediaFiles(folder, paths)
+  )
+  ipcMain.handle('project:import-clipboard', (_e, folder: string) => projects.importClipboardMedia(folder))
+  ipcMain.handle('project:load-recording-asset', async (_e, projectFolder: string, recordingFolder: string) => {
+    try {
+      return await projects.adoptRecordingAsset(projectFolder, recordingFolder)
+    } catch (err) {
+      console.error('failed to load recording asset', err)
+      return null
+    }
+  })
+  ipcMain.handle('project:save-transcript', (_e, folder: string, transcript: Transcript) =>
+    projects.saveTranscript(folder, transcript)
+  )
+  ipcMain.handle('project:load-transcript', (_e, folder: string) => projects.loadTranscript(folder))
+  ipcMain.handle('project:save-poster', (
+    _e,
+    asset: { id?: string; kind: AssetKind; source: string; projectFolder?: string },
+    data: ArrayBuffer
+  ) =>
+    projects.savePoster(asset, data)
+  )
+
+  // --- AI ---------------------------------------------------------------------
+
+  ipcMain.handle('ai:has-key', () => ai.hasApiKey())
+  ipcMain.handle('ai:set-key', (_e, key: string) => ai.setApiKey(key))
+  ipcMain.handle('ai:transcribe', (_e, wav: ArrayBuffer) => ai.transcribe(wav))
+  ipcMain.handle('ai:chat', (_e, payload: { system: string; messages: ChatMessage[] }) => ai.chat(payload))
+
+  // --- Aux capture (mic/camera companion tracks) ------------------------------
+
+  ipcMain.handle('recording:save-aux', async (_e, name: string, data: ArrayBuffer) => {
+    if (name !== 'mic.webm' && name !== 'camera.webm') return false
+    const folder = recorder.currentFolder
+    if (!folder) return false
+    await writeFile(join(folder, name), Buffer.from(data))
+    return true
+  })
+
+  // Global media paste: grab clipboard media into the active editor's project
+  // even when the app isn't focused.
+  if (!isE2E) {
+    globalShortcut.register('CommandOrControl+Shift+V', () => {
+      const win = editorWindow
+      if (!win || win.isDestroyed()) return
+      win.webContents.send('paste-media')
+      win.show()
+    })
+  }
 
   ipcMain.handle('export:save', async (_e, data: ArrayBuffer, defaultName: string) => {
     const win = editorWindow ?? BrowserWindow.getFocusedWindow()
@@ -395,11 +974,24 @@ app.whenReady().then(() => {
   })
 
   // Launch onto the home/start screen; the recorder widget appears on demand.
-  createEditorWindow({ show: true })
+  const initialWindow = createEditorWindow({ show: !isE2E })
+  // Bring the app (and the home window) to the foreground on launch — in dev
+  // Electron starts behind the terminal and never activates on its own.
+  initialWindow.once('ready-to-show', () => {
+    if (!isE2E) app.focus({ steal: true })
+  })
 
   app.on('activate', () => {
-    if (editorWindows.size === 0) createEditorWindow({ show: true })
-    else editorWindow?.show()
+    if (isE2E) return
+    applyDockIcon()
+    // Leave hidden editors alone while a capture is running.
+    if (recorder.isRecording) return
+    if (editorWindows.size === 0) {
+      createEditorWindow({ show: true })
+    } else if (editorWindow && !editorWindow.isDestroyed()) {
+      if (editorWindow.isMinimized()) editorWindow.restore()
+      editorWindow.show()
+    }
   })
 })
 

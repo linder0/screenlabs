@@ -26,26 +26,69 @@
   --color-danger: #e5697a;
   --color-danger-hover: #ef7d8c;
   --color-danger-soft: #f39aa6;
+  /* Recording red — the record button and live indicator use the macOS system
+     red rather than the editor's rose "danger" tone. */
+  --color-rec: #ff453a;
+  --color-rec-hover: #ff5f55;
 
-  /* Frosted "glass" surfaces used by the floating widget windows. */
-  --color-glass: rgba(18, 18, 20, 0.92);
-  --color-glass-strong: rgba(18, 18, 20, 0.95);
-  --color-glass-dim: rgba(18, 18, 20, 0.85);
+  /* Opaque surfaces keep the floating recorder crisp over any desktop. */
+  --color-glass: #17161b;
+  --color-glass-strong: #1c1b20;
+  --color-glass-dim: #141318;
 
   --font-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', sans-serif;
 
-  /* Elevation scale. */
-  --shadow-glass: 0 18px 50px rgba(0, 0, 0, 0.5);
+  /* Responsive editor chrome. Tight at compact window sizes, with a modest
+     increase on larger displays so spacing stays balanced rather than fixed. */
+  --spacing-editor-edge: clamp(0.625rem, 0.45rem + 0.35vw, 0.875rem);
+  --spacing-editor-gap: clamp(0.375rem, 0.3rem + 0.2vw, 0.625rem);
+  --spacing-editor-gutter: clamp(0.5rem, 0.4rem + 0.2vw, 0.75rem);
+
+  /* Elevation scale. The floating widget's window is sized tightly to its
+     content, so its shadow blur must stay within the wrapper's transparent
+     padding (see RecorderWidget) or it clips into a hard-edged halo. */
+  --shadow-glass: 0 10px 30px rgba(0, 0, 0, 0.5);
   --shadow-menu: 0 12px 30px rgba(0, 0, 0, 0.45);
   --shadow-card: 0 10px 30px rgba(0, 0, 0, 0.35);
+  /* Notch HUD elevation: the resting pill (pop) and the expanded dropdown /
+     files panel (drop). The notch window reserves margin for the drop blur so
+     it bleeds softly instead of clipping (see NotchHud). */
+  --shadow-notch-pop: 0 8px 24px rgba(0, 0, 0, 0.45);
+  --shadow-notch-drop: 0 20px 60px rgba(0, 0, 0, 0.6);
 
   /* Recording indicator blink; the spinner reuses Tailwind's animate-spin. */
   --animate-rec-pulse: rec-pulse 1.2s ease-in-out infinite;
+  /* Widget popover open: fades/slides up to mask the OS window resize lag. */
+  --animate-widget-pop: widget-pop 120ms ease-out;
+  /* Notch dropdown rows: staggered fade/slide-in as the pill stretches open. */
+  --animate-notch-item: notch-item 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @keyframes rec-pulse {
   50% {
     opacity: 0.35;
+  }
+}
+
+@keyframes widget-pop {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes notch-item {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
   }
 }
 

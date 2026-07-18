@@ -1,6 +1,13 @@
-import type { StyleSettings, ZoomRegion } from '@/engine/types'
+import type { StyleSettings, WebcamPosition, ZoomRegion } from '@/engine/types'
 import { Button, Slider, cn } from '@/ui'
-import { Note, SectionHeading, pct, type SetStyle } from '../primitives'
+import { ChoiceGroup, Divider, Note, SectionHeading, ToggleRow, pct, type SetStyle } from '../primitives'
+
+const WEBCAM_POSITIONS: { id: WebcamPosition; label: string }[] = [
+  { id: 'tl', label: 'Top left' },
+  { id: 'tr', label: 'Top right' },
+  { id: 'bl', label: 'Bottom left' },
+  { id: 'br', label: 'Bottom right' }
+]
 
 export interface CameraPanelProps {
   style: StyleSettings
@@ -14,9 +21,11 @@ export interface CameraPanelProps {
   onUpdateZoom: (id: string, patch: Partial<ZoomRegion>) => void
   onRemoveZoom: (id: string) => void
   onRedetectZooms: () => void
+  /** Whether any clip on the timeline has a webcam companion track. */
+  hasWebcam: boolean
 }
 
-/** Auto-camera defaults plus per-zoom editing and the zoom list. */
+/** Auto-camera defaults plus per-zoom editing, the zoom list, and the webcam bubble. */
 export function CameraPanel({
   style,
   set,
@@ -28,7 +37,8 @@ export function CameraPanel({
   onSelectZoom,
   onUpdateZoom,
   onRemoveZoom,
-  onRedetectZooms
+  onRedetectZooms,
+  hasWebcam
 }: CameraPanelProps): React.JSX.Element {
   const selectedZoom = zooms.find((z) => z.id === selectedZoomId) ?? null
 
@@ -105,6 +115,38 @@ export function CameraPanel({
             )
           })}
       </div>
+
+      <Divider>
+        <SectionHeading>Webcam bubble</SectionHeading>
+        {hasWebcam ? (
+          <>
+            <ToggleRow label="Show webcam" on={style.webcamEnabled} onChange={(on) => set('webcamEnabled', on)} />
+            <div className="mt-4">
+              <ChoiceGroup
+                value={style.webcamPosition}
+                onChange={(v) => set('webcamPosition', v)}
+                options={WEBCAM_POSITIONS}
+                columns={2}
+              />
+            </div>
+            <div className="mt-4">
+              <Slider
+                label="Size"
+                value={style.webcamSize}
+                min={0.1}
+                max={0.4}
+                step={0.01}
+                onChange={(v) => set('webcamSize', v)}
+                format={pct}
+              />
+            </div>
+          </>
+        ) : (
+          <Note className="mt-0">
+            No webcam track in this project — enable the camera in the recorder widget before recording.
+          </Note>
+        )}
+      </Divider>
     </section>
   )
 }

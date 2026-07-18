@@ -90,7 +90,7 @@ export default function ZoomTimeline({
   return (
     <div
       ref={laneRef}
-      className="relative h-10 w-full cursor-crosshair overflow-hidden rounded-lg border border-border bg-panel-2"
+      className="relative h-10 w-full cursor-crosshair overflow-hidden rounded-md border border-white/[0.07] bg-panel/70 shadow-[0_1px_2px_rgba(0,0,0,0.25),inset_0_1px_0_rgba(255,255,255,0.02)]"
       onPointerDown={(e) => {
         // Clicking empty lane deselects and seeks.
         if (e.target === e.currentTarget) {
@@ -111,9 +111,9 @@ export default function ZoomTimeline({
             <div
               key={z.id}
               className={cn(
-                'absolute top-[5px] bottom-[5px] box-border flex min-w-[6px] cursor-grab items-center justify-center rounded-md border border-accent bg-accent/35 select-none active:cursor-grabbing',
-                z.auto && 'border-dashed bg-accent/[0.22]',
-                selected && 'z-[2] bg-accent/50 shadow-[0_0_0_1px_var(--color-accent-hover)]'
+                'absolute top-1 bottom-1 box-border flex min-w-[6px] cursor-grab items-center justify-center rounded-[6px] border border-white/25 bg-white/15 shadow-[0_1px_3px_rgba(0,0,0,0.3)] select-none active:cursor-grabbing',
+                z.auto && 'border-dashed bg-white/10',
+                selected && 'z-[2] border-white/80 bg-white/25 shadow-[0_0_0_1px_rgba(255,255,255,0.5)]'
               )}
               style={{ left: `${left}%`, width: `${width}%` }}
               onPointerDown={(e) => beginDrag(e, z, 'move')}

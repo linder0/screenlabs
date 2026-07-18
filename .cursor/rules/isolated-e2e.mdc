@@ -1,0 +1,13 @@
+---
+description: Keep automated app testing off the user's real desktop
+alwaysApply: true
+---
+
+# Isolated Electron testing
+
+- Use `npm run dev:e2e` for automated Electron/CDP testing.
+- Never drive recording tests against `npm run dev`; that mode uses the real display and input devices.
+- Run `npm run build:sidecar` before recording tests when `sidecar/capture.swift` changed.
+- Use the `test:e2e*` scripts against the hidden E2E process.
+- Do not call `bringToFront`, show Electron windows, or register global shortcuts in E2E code.
+- Only test real ScreenCaptureKit capture when the user explicitly asks for a manual capture test.

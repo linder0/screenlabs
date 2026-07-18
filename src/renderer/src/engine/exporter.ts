@@ -1,42 +1,42 @@
 import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
-import { drawScene } from './compositor'
-import type { Project } from './scene'
+import { renderTimelineAudio } from './audio'
+import { fillBackground } from './backgrounds'
+import { drawOverlays, drawScene, type OverlayDraw } from './compositor'
+import type { Sequence } from './sequence'
 import type { StyleSettings } from './types'
 
 // Match the 60fps capture so zoom/pan motion stays buttery like Screen Studio.
 const FPS = 60
+const AUDIO_SAMPLE_RATE = 48000
+const AUDIO_CHANNELS = 2
 
 export interface ExportOptions {
-  project: Project
+  sequence: Sequence
   style: StyleSettings
-  videoUrl: string
   /** Output pixel dimensions (from the chosen aspect ratio). */
   outputWidth: number
   outputHeight: number
   onProgress(fraction: number): void
 }
 
+interface LoadedMedia {
+  el: HTMLVideoElement | HTMLImageElement
+  isVideo: boolean
+}
+
 /**
- * Renders the project frame-by-frame (seek -> evaluate -> draw -> encode) and
- * muxes to MP4 entirely in the renderer. Deterministic: uses the exact same
- * scene evaluation as the live preview.
+ * Renders the sequence frame-by-frame (resolve clip -> seek -> evaluate ->
+ * draw -> encode), mixes the timeline audio to an AAC track, and muxes to MP4
+ * entirely in the renderer. Deterministic: same scene evaluation as preview.
  */
 export async function exportMp4({
-  project,
+  sequence,
   style,
-  videoUrl,
   outputWidth,
   outputHeight,
   onProgress
 }: ExportOptions): Promise<ArrayBuffer> {
-  const video = document.createElement('video')
-  video.src = videoUrl
-  video.muted = true
-  video.preload = 'auto'
-  await new Promise<void>((resolve, reject) => {
-    video.onloadeddata = () => resolve()
-    video.onerror = () => reject(new Error('Failed to load recording for export'))
-  })
+  if (sequence.durationSec <= 0) throw new Error('Nothing to export — the timeline is empty')
 
   let width = Math.max(2, Math.round(outputWidth / 2) * 2)
   let height = Math.max(2, Math.round(outputHeight / 2) * 2)
@@ -55,9 +55,19 @@ export async function exportMp4({
   const ctx = canvas.getContext('2d', { alpha: false })
   if (!ctx) throw new Error('Could not create export canvas context')
 
+  // Mix the timeline audio up front (also validates whether we need a track).
+  const audioBuffer = await renderTimelineAudio(sequence, style, {
+    sampleRate: AUDIO_SAMPLE_RATE,
+    numberOfChannels: AUDIO_CHANNELS
+  }).catch(() => null)
+  const audioSupported = audioBuffer ? await aacSupported() : false
+
   const muxer = new Muxer({
     target: new ArrayBufferTarget(),
     video: { codec: 'avc', width, height },
+    ...(audioBuffer && audioSupported
+      ? { audio: { codec: 'aac', sampleRate: AUDIO_SAMPLE_RATE, numberOfChannels: AUDIO_CHANNELS } }
+      : {}),
     fastStart: 'in-memory'
   })
 
@@ -70,38 +80,192 @@ export async function exportMp4({
   })
   encoder.configure(config)
 
-  const totalFrames = Math.max(1, Math.round(project.durationSec * FPS))
+  // Media elements per asset, loaded lazily; also webcam companions. Loads
+  // retry with backoff: the media service can fail transiently under load.
+  const mediaCache = new Map<string, Promise<LoadedMedia>>()
+  const loadMedia = (key: string, url: string, isVideo: boolean): Promise<LoadedMedia> => {
+    let promise = mediaCache.get(key)
+    if (!promise) {
+      promise = new Promise<LoadedMedia>((resolve, reject) => {
+        let attempts = 0
+        const start = (): void => {
+          if (isVideo) {
+            const el = document.createElement('video')
+            el.src = url
+            el.muted = true
+            el.preload = 'auto'
+            el.onloadeddata = () => resolve({ el, isVideo: true })
+            el.onerror = () => retry('Failed to load media for export')
+          } else {
+            const el = new Image()
+            el.src = url
+            el.onload = () => resolve({ el, isVideo: false })
+            el.onerror = () => retry('Failed to load image for export')
+          }
+        }
+        const retry = (message: string): void => {
+          if (attempts < 3) {
+            attempts += 1
+            setTimeout(start, 400 * attempts)
+          } else {
+            reject(new Error(message))
+          }
+        }
+        start()
+      })
+      mediaCache.set(key, promise)
+    }
+    return promise
+  }
+
+  const totalFrames = Math.max(1, Math.round(sequence.durationSec * FPS))
   const frameDurationUs = 1_000_000 / FPS
 
   for (let i = 0; i < totalFrames; i++) {
     if (encodeError) throw encodeError
-    const t = i / FPS
-    await seekTo(video, Math.min(t, Math.max(0, project.durationSec - 0.05)))
+    const t = Math.min(i / FPS, sequence.durationSec - 0.001)
+    const hit = sequence.clipAt(t)
 
-    drawScene(ctx, video, project.evaluate(t), style, width, height, project.videoWidth, project.videoHeight)
+    // Overlay-track clips active at t, seeked to their own source time.
+    const overlayDraws: OverlayDraw[] = []
+    for (const { overlay, sourceT } of sequence.overlaysAt(t)) {
+      try {
+        const media = await loadMedia(overlay.asset.id, overlay.asset.url, overlay.asset.kind !== 'image')
+        if (media.isVideo) {
+          await seekTo(media.el as HTMLVideoElement, Math.min(sourceT, Math.max(0, overlay.asset.durationSec - 0.05)))
+        }
+        overlayDraws.push({
+          source: media.el,
+          sourceWidth: overlay.asset.width,
+          sourceHeight: overlay.asset.height,
+          ...overlay.transform
+        })
+      } catch {
+        // Skip overlays whose media fails to load; the scene still renders.
+      }
+    }
 
-    const frame = new VideoFrame(canvas, {
+    if (hit && !sequence.mainHidden) {
+      const { clip, sourceT, localT } = hit
+      const asset = clip.asset
+
+      const media = await loadMedia(asset.id, asset.url, asset.kind !== 'image')
+      if (media.isVideo) {
+        await seekTo(media.el as HTMLVideoElement, Math.min(sourceT, Math.max(0, asset.durationSec - 0.05)))
+      }
+
+      let webcam: { source: CanvasImageSource; sourceWidth: number; sourceHeight: number } | null = null
+      if (style.webcamEnabled && asset.cameraUrl) {
+        try {
+          const cam = await loadMedia(`${asset.id}:camera`, asset.cameraUrl, true)
+          const camEl = cam.el as HTMLVideoElement
+          await seekTo(camEl, Math.min(sourceT, Math.max(0, (camEl.duration || sourceT + 1) - 0.05)))
+          webcam = { source: camEl, sourceWidth: camEl.videoWidth, sourceHeight: camEl.videoHeight }
+        } catch {
+          webcam = null
+        }
+      }
+
+      const frame = sequence.evaluate(clip.offsetSec + localT)
+      drawScene(ctx, media.el, frame, style, width, height, asset.width, asset.height, webcam, overlayDraws)
+    } else {
+      // No main content at t (hidden track or overlays extending past its end).
+      fillBackground(ctx, width, height, style.background)
+      drawOverlays(ctx, overlayDraws, width, height)
+    }
+
+    const videoFrame = new VideoFrame(canvas, {
       timestamp: Math.round(i * frameDurationUs),
       duration: Math.round(frameDurationUs)
     })
-    encoder.encode(frame, { keyFrame: i % 120 === 0 })
-    frame.close()
+    encoder.encode(videoFrame, { keyFrame: i % 120 === 0 })
+    videoFrame.close()
 
     // Backpressure: don't let the encode queue run away from us.
     while (encoder.encodeQueueSize > 6) {
       await new Promise((r) => setTimeout(r, 5))
     }
-    onProgress((i + 1) / totalFrames)
+    onProgress(((i + 1) / totalFrames) * (audioBuffer ? 0.95 : 1))
   }
 
   await encoder.flush()
   encoder.close()
   if (encodeError) throw encodeError
+
+  if (audioBuffer && audioSupported) {
+    await encodeAudio(audioBuffer, muxer)
+    onProgress(1)
+  }
+
   muxer.finalize()
 
-  video.removeAttribute('src')
-  video.load()
+  for (const promise of mediaCache.values()) {
+    void promise.then((m) => {
+      if (m.isVideo) {
+        m.el.removeAttribute('src')
+        ;(m.el as HTMLVideoElement).load()
+      }
+    })
+  }
   return (muxer.target as ArrayBufferTarget).buffer
+}
+
+async function aacSupported(): Promise<boolean> {
+  if (typeof AudioEncoder === 'undefined') return false
+  try {
+    const support = await AudioEncoder.isConfigSupported({
+      codec: 'mp4a.40.2',
+      sampleRate: AUDIO_SAMPLE_RATE,
+      numberOfChannels: AUDIO_CHANNELS,
+      bitrate: 128_000
+    })
+    return support.supported === true
+  } catch {
+    return false
+  }
+}
+
+/** Encode the mixed timeline audio buffer as AAC and add it to the muxer. */
+async function encodeAudio(buffer: AudioBuffer, muxer: Muxer<ArrayBufferTarget>): Promise<void> {
+  let encodeError: Error | null = null
+  const encoder = new AudioEncoder({
+    output: (chunk, meta) => muxer.addAudioChunk(chunk, meta),
+    error: (e) => {
+      encodeError = e instanceof Error ? e : new Error(String(e))
+    }
+  })
+  encoder.configure({
+    codec: 'mp4a.40.2',
+    sampleRate: buffer.sampleRate,
+    numberOfChannels: buffer.numberOfChannels,
+    bitrate: 128_000
+  })
+
+  // Feed in ~100ms planar chunks.
+  const chunkFrames = Math.round(buffer.sampleRate / 10)
+  const channels = buffer.numberOfChannels
+  const channelData = Array.from({ length: channels }, (_, ch) => buffer.getChannelData(ch))
+  for (let start = 0; start < buffer.length; start += chunkFrames) {
+    if (encodeError) throw encodeError
+    const frames = Math.min(chunkFrames, buffer.length - start)
+    const data = new Float32Array(frames * channels)
+    for (let ch = 0; ch < channels; ch++) {
+      data.set(channelData[ch].subarray(start, start + frames), ch * frames)
+    }
+    const audioData = new AudioData({
+      format: 'f32-planar',
+      sampleRate: buffer.sampleRate,
+      numberOfFrames: frames,
+      numberOfChannels: channels,
+      timestamp: Math.round((start / buffer.sampleRate) * 1_000_000),
+      data
+    })
+    encoder.encode(audioData)
+    audioData.close()
+  }
+  await encoder.flush()
+  encoder.close()
+  if (encodeError) throw encodeError
 }
 
 async function pickEncoderConfig(width: number, height: number): Promise<VideoEncoderConfig | null> {

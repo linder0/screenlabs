@@ -1,10 +1,15 @@
-import type { RawEvent } from '@shared/types'
+import type { RawEvent, SourceCrop } from '@shared/types'
+import { normalizeSourceCrop } from './crop'
 
 export type AspectId = 'source' | '16:9' | '9:16' | '1:1' | '4:3'
+
+export type WebcamPosition = 'br' | 'bl' | 'tr' | 'tl'
 
 export interface StyleSettings {
   /** Output aspect ratio. Late-bound: reframes preview + export without recropping pixels. */
   aspect: AspectId
+  /** Non-destructive source rectangle used for the main screen track. */
+  crop?: SourceCrop
   /** Background preset id from backgrounds.ts */
   background: string
   /** Padding around the card, as a fraction of the canvas' smaller dimension (0..0.25). */
@@ -17,6 +22,17 @@ export interface StyleSettings {
   zoomIntensity: number
   /** Cursor size multiplier. */
   cursorSize: number
+  /** Draw the synthetic cursor at all. */
+  showCursor: boolean
+  /** Silence the microphone companion track in preview + export. */
+  muteMic: boolean
+  /** Silence recorded system audio in preview + export. */
+  muteSystem: boolean
+  /** Composite the webcam companion track as a floating bubble. */
+  webcamEnabled: boolean
+  webcamPosition: WebcamPosition
+  /** Bubble diameter as a fraction of the canvas' smaller dimension. */
+  webcamSize: number
 }
 
 export const DEFAULT_STYLE: StyleSettings = {
@@ -26,7 +42,18 @@ export const DEFAULT_STYLE: StyleSettings = {
   cornerRadius: 0,
   shadow: 0.7,
   zoomIntensity: 0.6,
-  cursorSize: 1.4
+  cursorSize: 1.4,
+  showCursor: true,
+  muteMic: false,
+  muteSystem: false,
+  webcamEnabled: true,
+  webcamPosition: 'br',
+  webcamSize: 0.22
+}
+
+/** Merge a persisted style blob with defaults (tolerates older documents). */
+export function styleFromDoc(blob: Record<string, unknown> | undefined): StyleSettings {
+  return { ...DEFAULT_STYLE, ...(blob as Partial<StyleSettings> | undefined) }
 }
 
 export const ASPECTS: { id: AspectId; label: string }[] = [
@@ -42,7 +69,12 @@ export const ASPECTS: { id: AspectId; label: string }[] = [
  * tier (vs. 1080p) so exported detail/text stays crisp like Screen Studio;
  * 'source' preserves the full Retina capture resolution.
  */
-export function outputDimensions(aspect: AspectId, srcW: number, srcH: number): { width: number; height: number } {
+export function outputDimensions(
+  aspect: AspectId,
+  srcW: number,
+  srcH: number,
+  crop?: SourceCrop
+): { width: number; height: number } {
   const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2)
   switch (aspect) {
     case '16:9':
@@ -54,8 +86,10 @@ export function outputDimensions(aspect: AspectId, srcW: number, srcH: number): 
     case '4:3':
       return { width: 1920, height: 1440 }
     case 'source':
-    default:
-      return { width: even(srcW), height: even(srcH) }
+    default: {
+      const sourceCrop = normalizeSourceCrop(crop)
+      return { width: even(srcW * sourceCrop.width), height: even(srcH * sourceCrop.height) }
+    }
   }
 }
 

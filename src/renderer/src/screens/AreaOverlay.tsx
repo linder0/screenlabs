@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import type { DisplayInfo } from '@shared/types'
 
 interface Point {
   x: number
@@ -12,8 +11,11 @@ export default function AreaOverlay(): React.JSX.Element {
   const displayId = useRef<number | null>(null)
 
   useEffect(() => {
-    window.overlay.listDisplays().then((list: DisplayInfo[]) => {
-      displayId.current = (list.find((d) => d.isPrimary) ?? list[0])?.id ?? null
+    // One overlay exists per display; capture the display this overlay covers.
+    // Client coordinates are already display-local, which is what the
+    // sidecar's area mode expects.
+    window.overlay.getOverlayBounds().then((b) => {
+      displayId.current = b.displayId
     })
   }, [])
 

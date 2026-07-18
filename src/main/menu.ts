@@ -3,6 +3,8 @@ import { app, Menu, shell, type MenuItemConstructorOptions } from 'electron'
 interface MenuActions {
   newRecording: () => void
   newWindow: () => void
+  undo: () => void
+  redo: () => void
   startExport: () => void
   hasEditor: () => boolean
 }
@@ -41,8 +43,16 @@ export function buildMenu(actions: MenuActions): Menu {
     {
       label: 'Edit',
       submenu: [
-        { role: 'undo' },
-        { role: 'redo' },
+        {
+          label: 'Undo',
+          accelerator: 'CmdOrCtrl+Z',
+          click: () => actions.undo()
+        },
+        {
+          label: 'Redo',
+          accelerator: 'CmdOrCtrl+Shift+Z',
+          click: () => actions.redo()
+        },
         { type: 'separator' },
         { role: 'cut' },
         { role: 'copy' },

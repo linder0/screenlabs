@@ -1,10 +1,10 @@
 /**
  * Shared chrome for the floating widget windows: fills the transparent OS
- * window, centers content, and makes the whole surface draggable while keeping
- * interactive children clickable.
+ * window and centers content. Only the visible glass island is draggable; the
+ * large transparent canvas must stay click-through.
  */
-export const WIDGET_BASE =
-  'flex h-screen items-center justify-center drag select-none [&_button]:no-drag'
+export const WIDGET_BASE = 'flex h-screen items-center justify-center select-none'
 
-/** Frosted-glass panel look shared by the widget bar, source list, and countdown. */
-export const WIDGET_GLASS = 'border border-white/[0.08] bg-glass shadow-glass backdrop-blur-[24px]'
+/** Opaque panel shared by the widget bar, recording control, and countdown. */
+export const WIDGET_GLASS =
+  'drag border border-white/[0.09] bg-glass shadow-glass [&_button]:no-drag'

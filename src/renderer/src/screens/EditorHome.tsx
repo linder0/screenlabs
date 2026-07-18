@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
-import type { RecordingInfo, RecordingMeta } from '@shared/types'
+import type { ProjectInfo, ProjectMeta, RecordingInfo } from '@shared/types'
+import PosterThumb from '@/components/PosterThumb'
 import Titlebar from '@/components/Titlebar'
 import {
   ClockIcon,
+  FilmIcon,
   FolderIcon,
   GridIcon,
   ListIcon,
@@ -10,9 +12,12 @@ import {
   RecordIcon,
   TrashIcon
 } from '@/components/icons'
-import { Badge, cn, Kbd } from '@/ui'
+import { Badge, cn, ConfirmDialog, Kbd } from '@/ui'
 
 type ViewMode = 'grid' | 'list'
+type PendingDelete =
+  | { kind: 'project'; item: ProjectInfo }
+  | { kind: 'recording'; item: RecordingInfo }
 const VIEW_KEY = 'home.recentView'
 
 function formatDuration(sec: number): string {
@@ -35,10 +40,12 @@ function formatDate(ms: number): string {
 export default function EditorHome({
   onOpen
 }: {
-  onOpen: (meta: RecordingMeta) => void
+  onOpen: (project: ProjectMeta) => void
 }): React.JSX.Element {
+  const [projects, setProjects] = useState<ProjectInfo[]>([])
   const [recordings, setRecordings] = useState<RecordingInfo[]>([])
   const [busy, setBusy] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
   const [view, setView] = useState<ViewMode>(() =>
     localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'grid'
   )
@@ -49,6 +56,7 @@ export default function EditorHome({
   }, [])
 
   const refresh = useCallback(() => {
+    void window.projects.list().then(setProjects)
     void window.recorder.listRecordings().then(setRecordings)
   }, [])
 
@@ -59,13 +67,29 @@ export default function EditorHome({
     return () => window.removeEventListener('focus', refresh)
   }, [refresh])
 
-  const openFolder = useCallback(
+  const openProject = useCallback(
     async (folder: string) => {
       if (busy) return
       setBusy(true)
       try {
-        const meta = await window.recorder.openRecording(folder)
+        const meta = await window.projects.open(folder)
         if (meta) onOpen(meta)
+      } finally {
+        setBusy(false)
+      }
+    },
+    [busy, onOpen]
+  )
+
+  /** Open a recording's project, reusing the existing one if it has been opened
+   * before so edits (zoom timestamps, trims) aren't lost to a fresh duplicate. */
+  const openRecording = useCallback(
+    async (folder: string) => {
+      if (busy) return
+      setBusy(true)
+      try {
+        const meta = await window.projects.openForRecording(folder)
+        onOpen(meta)
       } finally {
         setBusy(false)
       }
@@ -77,18 +101,42 @@ export default function EditorHome({
     if (busy) return
     setBusy(true)
     try {
-      const meta = await window.recorder.openRecordingDialog()
-      if (meta) onOpen(meta)
+      const rec = await window.recorder.openRecordingDialog()
+      if (rec) {
+        const meta = await window.projects.openForRecording(rec.folder)
+        onOpen(meta)
+      }
     } finally {
       setBusy(false)
     }
   }, [busy, onOpen])
 
-  const remove = useCallback(async (e: React.MouseEvent, folder: string) => {
+  const requestProjectDelete = useCallback((e: React.MouseEvent, item: ProjectInfo) => {
     e.stopPropagation()
-    const ok = await window.recorder.deleteRecording(folder)
-    if (ok) setRecordings((prev) => prev.filter((r) => r.folder !== folder))
+    setPendingDelete({ kind: 'project', item })
   }, [])
+
+  const requestRecordingDelete = useCallback((e: React.MouseEvent, item: RecordingInfo) => {
+    e.stopPropagation()
+    setPendingDelete({ kind: 'recording', item })
+  }, [])
+
+  const confirmDelete = useCallback(async () => {
+    if (!pendingDelete || busy) return
+    setBusy(true)
+    try {
+      if (pendingDelete.kind === 'project') {
+        const ok = await window.projects.delete(pendingDelete.item.folder)
+        if (ok) setProjects((prev) => prev.filter((project) => project.folder !== pendingDelete.item.folder))
+      } else {
+        const ok = await window.recorder.deleteRecording(pendingDelete.item.folder)
+        if (ok) setRecordings((prev) => prev.filter((recording) => recording.folder !== pendingDelete.item.folder))
+      }
+      setPendingDelete(null)
+    } finally {
+      setBusy(false)
+    }
+  }, [busy, pendingDelete])
 
   return (
     <>
@@ -129,26 +177,19 @@ export default function EditorHome({
             />
           </div>
 
-          {/* Recent recordings */}
+          {/* Projects */}
           <div className="mt-12 flex items-center justify-between">
             <div className="flex items-center gap-2 text-[13px] font-medium text-fg-dim">
-              <span>Recent recordings</span>
-              {recordings.length > 0 && <Badge className="normal-case">{recordings.length}</Badge>}
+              <FilmIcon size={14} />
+              <span>Projects</span>
+              {projects.length > 0 && <Badge className="normal-case">{projects.length}</Badge>}
             </div>
-            {recordings.length > 0 && (
+            {projects.length > 0 && (
               <div className="flex items-center gap-0.5 rounded-[9px] border border-border bg-panel p-0.5">
-                <ViewToggle
-                  active={view === 'grid'}
-                  label="Grid view"
-                  onClick={() => setViewMode('grid')}
-                >
+                <ViewToggle active={view === 'grid'} label="Grid view" onClick={() => setViewMode('grid')}>
                   <GridIcon />
                 </ViewToggle>
-                <ViewToggle
-                  active={view === 'list'}
-                  label="List view"
-                  onClick={() => setViewMode('list')}
-                >
+                <ViewToggle active={view === 'list'} label="List view" onClick={() => setViewMode('list')}>
                   <ListIcon />
                 </ViewToggle>
               </div>
@@ -156,41 +197,76 @@ export default function EditorHome({
           </div>
 
           <div className="mt-2">
-            {recordings.length === 0 ? (
-              <div className="rounded-[14px] border border-dashed border-border py-12 text-center leading-[1.7] text-fg-dim">
-                <p>No recordings yet.</p>
+            {projects.length === 0 ? (
+              <div className="rounded-[14px] border border-dashed border-border py-10 text-center leading-[1.7] text-fg-dim">
+                <p>No projects yet.</p>
                 <p className="text-xs opacity-[0.85]">
-                  Press <Kbd>⌘N</Kbd> or click <strong>New Recording</strong> to capture your screen.
+                  Press <Kbd>⌘N</Kbd> to record — every recording opens as a project you can stitch more clips into.
                 </p>
               </div>
             ) : view === 'grid' ? (
               <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-4">
-                {recordings.map((r) => (
-                  <RecordingCard
-                    key={r.folder}
-                    rec={r}
+                {projects.map((p) => (
+                  <ProjectCard
+                    key={p.folder}
+                    project={p}
                     disabled={busy}
-                    onOpen={() => openFolder(r.folder)}
-                    onDelete={(e) => remove(e, r.folder)}
+                    onOpen={() => void openProject(p.folder)}
+                    onDelete={(e) => requestProjectDelete(e, p)}
                   />
                 ))}
               </div>
             ) : (
               <div className="flex flex-col gap-1">
-                {recordings.map((r) => (
-                  <RecordingRow
-                    key={r.folder}
-                    rec={r}
+                {projects.map((p) => (
+                  <ProjectRow
+                    key={p.folder}
+                    project={p}
                     disabled={busy}
-                    onOpen={() => openFolder(r.folder)}
-                    onDelete={(e) => remove(e, r.folder)}
+                    onOpen={() => void openProject(p.folder)}
+                    onDelete={(e) => requestProjectDelete(e, p)}
                   />
                 ))}
               </div>
             )}
           </div>
+
+          {/* Raw recordings (open one to start a project from it) */}
+          {recordings.length > 0 && (
+            <>
+              <div className="mt-12 flex items-center gap-2 text-[13px] font-medium text-fg-dim">
+                <RecordIcon size={14} />
+                <span>Recordings</span>
+                <Badge className="normal-case">{recordings.length}</Badge>
+              </div>
+              <div className="mt-2 flex flex-col gap-1">
+                {recordings.map((r) => (
+                  <RecordingRow
+                    key={r.folder}
+                    rec={r}
+                    disabled={busy}
+                    onOpen={() => void openRecording(r.folder)}
+                    onDelete={(e) => requestRecordingDelete(e, r)}
+                  />
+                ))}
+              </div>
+            </>
+          )}
         </div>
       </div>
+      {pendingDelete && (
+        <ConfirmDialog
+          title={`Delete “${pendingDelete.item.name}”?`}
+          description={
+            pendingDelete.kind === 'project'
+              ? 'This permanently deletes the project and its managed media copies. Original files imported from elsewhere are not affected.'
+              : 'This permanently deletes the saved recording and cannot be undone.'
+          }
+          busy={busy}
+          onCancel={() => setPendingDelete(null)}
+          onConfirm={() => void confirmDelete()}
+        />
+      )}
     </>
   )
 }
@@ -222,12 +298,7 @@ function ActionCard({
           : 'border-border bg-panel enabled:hover:border-border enabled:hover:bg-panel-2'
       )}
     >
-      <span
-        className={cn(
-          '[&>svg]:block',
-          accent ? 'text-fg' : 'text-fg-dim group-hover:text-fg'
-        )}
-      >
+      <span className={cn('[&>svg]:block', accent ? 'text-fg' : 'text-fg-dim group-hover:text-fg')}>
         {icon}
       </span>
       <span className="flex flex-col gap-0.5">
@@ -266,13 +337,13 @@ function ViewToggle({
   )
 }
 
-function RecordingCard({
-  rec,
+function ProjectCard({
+  project,
   disabled,
   onOpen,
   onDelete
 }: {
-  rec: RecordingInfo
+  project: ProjectInfo
   disabled: boolean
   onOpen: () => void
   onDelete: (e: React.MouseEvent) => void
@@ -282,32 +353,93 @@ function RecordingCard({
       className="group relative flex cursor-pointer flex-col text-left text-fg transition-opacity duration-150 disabled:cursor-default disabled:opacity-60"
       onClick={onOpen}
       disabled={disabled}
-      title={rec.name}
+      title={project.name}
     >
       <div className="relative aspect-[16/10] overflow-hidden bg-black transition-opacity duration-150 group-enabled:group-hover:opacity-90">
-        <video
-          src={rec.videoUrl}
-          preload="metadata"
-          muted
-          playsInline
-          className="pointer-events-none h-full w-full object-cover"
-        />
+        {project.previewSource && (
+          <PosterThumb
+            id={project.previewAssetId ?? undefined}
+            kind={project.previewKind ?? 'video'}
+            source={project.previewSource}
+            projectFolder={project.folder}
+            videoUrl={project.previewUrl}
+            posterUrl={project.posterUrl}
+            alt={project.name}
+            className="pointer-events-none h-full w-full"
+          />
+        )}
         <span className="absolute right-2 bottom-2 inline-flex items-center gap-1 rounded-[7px] bg-black/[0.68] px-[7px] py-[3px] text-[11px] text-white tabular-nums [&>svg]:block">
-          <ClockIcon /> {formatDuration(rec.durationSec)}
+          <ClockIcon /> {formatDuration(project.durationSec)}
+        </span>
+        <span className="absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-[7px] bg-black/[0.68] px-[7px] py-[3px] text-[11px] text-white tabular-nums">
+          {project.clipCount} clip{project.clipCount === 1 ? '' : 's'}
         </span>
         <span
           className="absolute top-2 right-2 inline-flex h-7 w-7 items-center justify-center rounded-lg bg-black/60 text-white opacity-0 transition-[opacity,background-color] duration-150 group-hover:opacity-100 hover:bg-danger [&>svg]:block"
           role="button"
-          aria-label="Delete recording"
+          aria-label="Delete project"
           onClick={onDelete}
         >
           <TrashIcon />
         </span>
       </div>
       <div className="flex min-w-0 flex-col gap-[3px] pt-2.5">
-        <span className="truncate text-[13px] font-semibold">{rec.name}</span>
-        <span className="text-xs text-fg-dim">{formatDate(rec.createdAt)}</span>
+        <span className="truncate text-[13px] font-semibold">{project.name}</span>
+        <span className="text-xs text-fg-dim">{formatDate(project.createdAt)}</span>
       </div>
+    </button>
+  )
+}
+
+function ProjectRow({
+  project,
+  disabled,
+  onOpen,
+  onDelete
+}: {
+  project: ProjectInfo
+  disabled: boolean
+  onOpen: () => void
+  onDelete: (e: React.MouseEvent) => void
+}): React.JSX.Element {
+  return (
+    <button
+      className="group relative flex cursor-pointer items-center gap-3 rounded-[10px] px-2.5 py-2 text-left text-fg transition-colors duration-150 enabled:hover:bg-white/[0.03] active:not-disabled:scale-[0.997] disabled:cursor-default disabled:opacity-60"
+      onClick={onOpen}
+      disabled={disabled}
+      title={project.name}
+    >
+      <div className="relative h-11 w-[70px] shrink-0 overflow-hidden rounded-md bg-black">
+        {project.previewSource && (
+          <PosterThumb
+            id={project.previewAssetId ?? undefined}
+            kind={project.previewKind ?? 'video'}
+            source={project.previewSource}
+            projectFolder={project.folder}
+            videoUrl={project.previewUrl}
+            posterUrl={project.posterUrl}
+            alt={project.name}
+            className="pointer-events-none h-full w-full"
+          />
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-[13px] font-semibold">{project.name}</div>
+        <div className="text-xs text-fg-dim">
+          {formatDate(project.createdAt)} · {project.clipCount} clip{project.clipCount === 1 ? '' : 's'}
+        </div>
+      </div>
+      <span className="inline-flex items-center gap-1 text-xs text-fg-dim tabular-nums [&>svg]:block group-hover:opacity-0">
+        <ClockIcon /> {formatDuration(project.durationSec)}
+      </span>
+      <span
+        className="absolute right-2.5 inline-flex h-7 w-7 items-center justify-center rounded-lg text-fg-dim opacity-0 transition-[opacity,color,background-color] duration-150 group-hover:opacity-100 hover:bg-danger hover:text-white [&>svg]:block"
+        role="button"
+        aria-label="Delete project"
+        onClick={onDelete}
+      >
+        <TrashIcon />
+      </span>
     </button>
   )
 }
@@ -328,15 +460,16 @@ function RecordingRow({
       className="group relative flex cursor-pointer items-center gap-3 rounded-[10px] px-2.5 py-2 text-left text-fg transition-colors duration-150 enabled:hover:bg-white/[0.03] active:not-disabled:scale-[0.997] disabled:cursor-default disabled:opacity-60"
       onClick={onOpen}
       disabled={disabled}
-      title={rec.name}
+      title={`${rec.name} — opens as a new project`}
     >
       <div className="relative h-11 w-[70px] shrink-0 overflow-hidden rounded-md bg-black">
-        <video
-          src={rec.videoUrl}
-          preload="metadata"
-          muted
-          playsInline
-          className="pointer-events-none h-full w-full object-cover"
+        <PosterThumb
+          kind="recording"
+          source={rec.folder}
+          videoUrl={rec.videoUrl}
+          posterUrl={rec.posterUrl}
+          alt={rec.name}
+          className="pointer-events-none h-full w-full"
         />
       </div>
       <div className="min-w-0 flex-1">

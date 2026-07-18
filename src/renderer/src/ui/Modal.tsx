@@ -7,18 +7,22 @@ import { cn } from './cn'
 export function Modal({
   children,
   onClose,
-  className
+  className,
+  role = 'dialog'
 }: {
   children: React.ReactNode
   onClose?: () => void
   className?: string
+  role?: React.AriaRole
 }): React.JSX.Element {
   return (
     <div
-      className="fixed inset-0 z-10 flex items-center justify-center bg-black/60"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60"
       onClick={onClose}
     >
       <div
+        role={role}
+        aria-modal="true"
         className={cn(
           'flex min-w-[340px] flex-col items-center gap-3.5 rounded-2xl border border-border bg-panel px-9 py-7 text-center',
           className

@@ -18,7 +18,7 @@ export function SectionHeading({
   children: React.ReactNode
   className?: string
 }): React.JSX.Element {
-  return <h4 className={cn('mb-4 text-[11px] tracking-[0.08em] text-fg-dim uppercase', className)}>{children}</h4>
+  return <h4 className={cn('mb-3 text-[11px] tracking-[0.08em] text-fg-dim uppercase', className)}>{children}</h4>
 }
 
 /** A caption paragraph, spaced below the preceding control. */
@@ -29,7 +29,7 @@ export function Note({
   children: React.ReactNode
   className?: string
 }): React.JSX.Element {
-  return <p className={cn('mt-3.5', NOTE, className)}>{children}</p>
+  return <p className={cn('mt-3', NOTE, className)}>{children}</p>
 }
 
 /** A form-field label (white, sits above its input). */
@@ -45,7 +45,7 @@ export function FieldLabel({
 
 /** A block separated from the content above it by a top divider. */
 export function Divider({ children }: { children: React.ReactNode }): React.JSX.Element {
-  return <div className="mt-6 border-t border-border pt-5">{children}</div>
+  return <div className="mt-5 border-t border-border pt-4">{children}</div>
 }
 
 export type ChoiceOption<T extends string> = T | { id: T; label: string }
@@ -65,7 +65,7 @@ export function ChoiceGroup<T extends string>({
   columns?: keyof typeof GRID_COLS
 }): React.JSX.Element {
   return (
-    <div className={cn('grid gap-2', GRID_COLS[columns])}>
+    <div className={cn('grid gap-editor-gap', GRID_COLS[columns])}>
       {options.map((option) => {
         const id = typeof option === 'string' ? option : option.id
         const label = typeof option === 'string' ? option : option.label
@@ -75,7 +75,7 @@ export function ChoiceGroup<T extends string>({
             type="button"
             onClick={() => onChange(id)}
             className={cn(
-              'cursor-pointer rounded-lg border border-transparent bg-panel-2 px-2 py-2.5 text-[12px] text-fg-dim transition-colors hover:text-fg',
+              'cursor-pointer rounded-lg border border-transparent bg-panel-2 px-2 py-2 text-[12px] text-fg-dim transition-colors hover:text-fg',
               value === id && 'border-accent text-fg'
             )}
           >

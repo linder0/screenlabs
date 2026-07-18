@@ -1,76 +1,83 @@
 // End-to-end drive of the running dev app via CDP.
-// Start dev with: npx electron-vite dev -- --remote-debugging-port=9222
-// Then: node scripts/e2e.mjs
-import { readdirSync, statSync, writeFileSync } from 'fs'
-import { homedir } from 'os'
-import { join } from 'path'
+// Start the hidden, isolated app with: npm run dev:e2e
+// Then: npm run test:e2e
+import { writeFileSync } from 'fs'
 import puppeteer from 'puppeteer-core'
-
-const recordingsRoot = join(homedir(), 'Library/Application Support/screen-studio-dupe/recordings')
-const newestRecordingDir = () =>
-  readdirSync(recordingsRoot)
-    .map((n) => join(recordingsRoot, n))
-    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]
 
 const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9222', defaultViewport: null })
 const pages = () => browser.pages()
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
-// --- Drive the floating recorder widget -------------------------------------
-const widget = (await pages()).find((p) => p.url().includes('#widget'))
-if (!widget) throw new Error('recorder widget not found (press New Recording first)')
+const editor = (await pages()).find((p) => /^http:\/\/(localhost|127\.0\.0\.1):\d+\/?$/.test(p.url()))
+if (!editor) throw new Error('editor window not found')
+const isolated = await editor.evaluate(() => window.recorder.isolated)
+if (!isolated) {
+  throw new Error('refusing to run against the real desktop; start the app with `npm run dev:e2e`')
+}
 
-const label = await widget.evaluate(() => document.querySelector('.w-target')?.textContent)
-console.log('default target:', JSON.stringify(label))
+// Reset to the home screen if a project is open from a previous run.
+await editor.evaluate(() => {
+  document.querySelector('button[title="Back to home"]')?.click()
+})
+await sleep(500)
 
-await widget.evaluate(() => [...document.querySelectorAll('.w-mode')].find((b) => b.textContent.includes('Window'))?.click())
-await new Promise((r) => setTimeout(r, 1200))
-console.log('window list items:', await widget.evaluate(() => document.querySelectorAll('.w-list-item').length))
+// --- Seed a fresh project with a synthetic recording -------------------------
+// In isolated mode the main process replaces this target with generated frames;
+// no ScreenCaptureKit API or input device is touched.
+console.log('creating synthetic recording…')
+await editor.evaluate(() =>
+  window.recorder.startRecording({ mode: 'display', displayId: 0, systemAudio: false })
+)
+await sleep(1500)
+await editor.evaluate(() => window.recorder.stopRecording())
+await sleep(4000)
 
-await widget.evaluate(() => [...document.querySelectorAll('.w-mode')].find((b) => b.textContent.includes('Display'))?.click())
-await new Promise((r) => setTimeout(r, 300))
-console.log('recording via widget...')
-await widget.evaluate(() => document.querySelector('.w-record')?.click())
-await new Promise((r) => setTimeout(r, 3000))
-await new Promise((r) => setTimeout(r, 3000))
-await widget.evaluate(() => document.querySelector('.rec-btn.stop')?.click())
-await new Promise((r) => setTimeout(r, 3000))
-
-// --- Verify the editor received the recording -------------------------------
-const editor = (await pages()).find((p) => p.url().endsWith('5173/'))
-await editor.bringToFront()
-await new Promise((r) => setTimeout(r, 1500))
 const editorState = await editor.evaluate(() => ({
-  hasCanvas: !!document.querySelector('canvas.preview-canvas'),
-  metaNote: document.querySelector('.meta-note')?.textContent ?? null
+  hasCanvas: !!document.querySelector('canvas'),
+  canvasVisible: document.querySelector('canvas')?.style.visibility,
+  clipBlocks: document.querySelectorAll('[data-clip-id]').length
 }))
 console.log('editor:', JSON.stringify(editorState))
+if (editorState.canvasVisible !== 'visible') throw new Error('preview canvas not visible')
 
-// --- Run the export pipeline in-page against the fresh recording ------------
-const dir = newestRecordingDir()
-console.log('exporting', dir)
-const result = await editor.evaluate(async (folder) => {
-  const { analyzeRecording, buildProject } = await import('/src/engine/scene.ts')
-  const { segmentsToRegions } = await import('/src/engine/camera.ts')
+// --- Split at 1s and verify two clips ----------------------------------------
+await editor.evaluate(() => {
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', code: 'KeyS', bubbles: true }))
+})
+await sleep(500)
+
+// --- Export the project through the real pipeline ----------------------------
+console.log('exporting…')
+const result = await editor.evaluate(async () => {
+  const { buildSequence, analyzeAsset } = await import('/src/engine/sequence.ts')
   const { exportMp4 } = await import('/src/engine/exporter.ts')
-  const { DEFAULT_STYLE } = await import('/src/engine/types.ts')
-  const res = await fetch('media://' + encodeURI(folder + '/events.jsonl'))
-  const events = (await res.text()).split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l))
-  const meta = events.find((e) => e.type === 'meta')
-  const analysis = analyzeRecording(events, 5, meta.videoWidth, meta.videoHeight)
-  const project = buildProject(analysis, segmentsToRegions(analysis.segments, 0.6))
+  const { styleFromDoc, outputDimensions } = await import('/src/engine/types.ts')
+
+  const projects = await window.projects.list()
+  const meta = await window.projects.open(projects[0].folder)
+  const assetsById = new Map(meta.assets.map((a) => [a.id, a]))
+  const analyses = new Map(meta.assets.map((a) => [a.id, analyzeAsset(a)]))
+  const tracks = meta.doc.tracks ?? [
+    { id: 'main', name: 'Screen', kind: 'main', hidden: false, muted: false, locked: false, clips: meta.doc.clips }
+  ]
+  const sequence = buildSequence(tracks, assetsById, analyses)
+  const style = styleFromDoc(meta.doc.style)
+  const first = sequence.clips[0].asset
+  const out = outputDimensions(style.aspect, first.width, first.height, style.crop)
   const buffer = await exportMp4({
-    project,
-    style: DEFAULT_STYLE,
-    videoUrl: 'media://' + encodeURI(folder + '/screen.mp4'),
+    sequence,
+    style,
+    outputWidth: out.width,
+    outputHeight: out.height,
     onProgress: () => {}
   })
   const bytes = new Uint8Array(buffer)
   let bin = ''
   for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  return { size: buffer.byteLength, b64: btoa(bin) }
-}, dir)
+  return { size: buffer.byteLength, durationSec: sequence.durationSec, clips: sequence.clips.length, b64: btoa(bin) }
+})
 writeFileSync('/tmp/export-test.mp4', Buffer.from(result.b64, 'base64'))
-console.log(`export ok: ${result.size} bytes -> /tmp/export-test.mp4`)
+console.log(`export ok: ${result.clips} clip(s), ${result.durationSec.toFixed(1)}s, ${result.size} bytes -> /tmp/export-test.mp4`)
 
 await browser.disconnect()
 console.log('e2e done')

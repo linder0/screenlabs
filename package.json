@@ -8,9 +8,13 @@
   "scripts": {
     "build:sidecar": "./scripts/build-sidecar.sh",
     "dev": "electron-vite dev",
+    "dev:e2e": "node scripts/reset-e2e.mjs && SS_E2E_MODE=1 electron-vite dev -- --remote-debugging-port=9222",
     "build": "electron-vite build",
     "start": "electron-vite preview",
     "test": "tsx scripts/engine-test.ts",
+    "test:e2e": "node scripts/e2e.mjs",
+    "test:e2e:editing": "node scripts/e2e-editing.mjs",
+    "test:e2e:record": "node scripts/e2e-record.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "dist": "npm run build:sidecar && npm run build && electron-builder --mac",
     "dist:dmg": "npm run build:sidecar && npm run build && electron-builder --mac dmg"
@@ -35,6 +39,14 @@
       {
         "from": "sidecar/capture",
         "to": "sidecar/capture"
+      },
+      {
+        "from": "build/trayTemplate.png",
+        "to": "trayTemplate.png"
+      },
+      {
+        "from": "build/trayTemplate@2x.png",
+        "to": "trayTemplate@2x.png"
       }
     ],
     "directories": {
@@ -44,6 +56,7 @@
       "target": [
         "dir"
       ],
+      "icon": "build/icon.icns",
       "category": "public.app-category.productivity",
       "extendInfo": {
         "NSCameraUsageDescription": "Screen Studio Dupe records your screen and input.",

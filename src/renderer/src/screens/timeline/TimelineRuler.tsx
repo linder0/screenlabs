@@ -34,13 +34,16 @@ export default function TimelineRuler({ duration, pxPerSec, onScrub }: TimelineR
   }
 
   return (
-    <div className="relative h-[22px] cursor-pointer select-none" onPointerDown={beginScrub}>
+    <div
+      className="relative h-[22px] cursor-pointer border-b border-white/[0.06] bg-bg/35 select-none"
+      onPointerDown={beginScrub}
+    >
       {ticks.map((t) => {
         const left = timeToPx(t, pxPerSec)
         return (
           <div key={t} className="pointer-events-none absolute top-0 bottom-0" style={{ left: `${left}px` }}>
-            <span className="absolute bottom-0 left-0 h-[7px] w-px bg-border" />
-            <span className="absolute top-px left-1 text-[10px] whitespace-nowrap text-fg-dim tabular-nums">
+            <span className="absolute bottom-0 left-0 h-[6px] w-px bg-white/15" />
+            <span className="absolute top-px left-1 text-[9px] whitespace-nowrap text-fg-dim tabular-nums">
               {tickLabel(t, step)}
             </span>
           </div>

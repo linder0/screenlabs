@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { cn } from '@/ui'
+import { RangeInput, cn } from '@/ui'
 import { ChoiceGroup, Divider, FieldLabel, NOTE, Note, SectionHeading } from '../primitives'
 
 const SCREEN_STYLES = ['Focused', 'Smooth'] as const
@@ -28,14 +28,13 @@ export function AnimationPanel(): React.JSX.Element {
         <p className={cn('mb-2.5', NOTE)}>
           While the cursor or screen is moving, a cinematic motion-blur effect is applied.
         </p>
-        <input
-          type="range"
+        <RangeInput
+          aria-label="Motion blur"
           min={0}
           max={1}
           step={0.05}
           value={motionBlur}
-          onChange={(e) => setMotionBlur(Number(e.target.value))}
-          className="w-full accent-accent"
+          onChange={setMotionBlur}
         />
       </Divider>
     </section>

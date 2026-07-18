@@ -198,6 +198,74 @@ export const ListIcon = ({ size = 15 }: IconProps): React.JSX.Element =>
     </>
   )
 
+export const SparklesIcon = ({ size = 18 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <path d="M12 4l1.7 4.3L18 10l-4.3 1.7L12 16l-1.7-4.3L6 10l4.3-1.7z" strokeLinejoin="round" />
+      <path d="M18.5 15.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z" strokeLinejoin="round" />
+    </>
+  )
+
+export const ScissorsIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <circle cx="6" cy="6" r="2.5" />
+      <circle cx="6" cy="18" r="2.5" />
+      <path d="M8.2 7.6L20 19M8.2 16.4L20 5" strokeLinecap="round" />
+    </>
+  )
+
+export const FilmIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <path d="M7 4v16M17 4v16M3 9h4M3 15h4M17 9h4M17 15h4" />
+    </>
+  )
+
+export const ImageIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <rect x="3" y="4" width="18" height="16" rx="2" />
+      <circle cx="8.5" cy="9" r="1.5" />
+      <path d="M21 16l-5-5-4 4-2-2-7 7" strokeLinejoin="round" />
+    </>
+  )
+
+export const PlusIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(size, <path d="M12 5v14M5 12h14" />, { strokeLinecap: 'round' })
+
+export const EyeIcon = ({ size = 14 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" strokeLinejoin="round" />
+      <circle cx="12" cy="12" r="3" />
+    </>
+  )
+
+export const LockIcon = ({ size = 14 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <rect x="5.5" y="10.5" width="13" height="9" rx="2" />
+      <path d="M8 10.5V8a4 4 0 0 1 8 0v2.5" />
+    </>
+  )
+
+export const GearIcon = ({ size = 15 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <circle cx="12" cy="12" r="3.2" />
+      <path d="M12 2.8v3M12 18.2v3M21.2 12h-3M5.8 12h-3M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1M18.5 18.5l-2.1-2.1M7.6 7.6L5.5 5.5" strokeLinecap="round" />
+    </>
+  )
+
 export const ClockIcon = ({ size = 14 }: IconProps): React.JSX.Element =>
   svg(
     size,
