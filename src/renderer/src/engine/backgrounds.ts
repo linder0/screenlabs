@@ -48,8 +48,3 @@ export function fillBackground(
   ctx.fillStyle = getBackground(presetId).color
   ctx.fillRect(0, 0, width, height)
 }
-
-/** CSS color string for swatches in the UI. */
-export function backgroundCss(presetId: string): string {
-  return getBackground(presetId).color
-}

@@ -138,10 +138,3 @@ export interface SceneFrame {
   /** Keystroke overlay to display, or null when nothing was recently typed. */
   keystrokes: KeystrokeDisplay | null
 }
-
-export interface ProjectInputs {
-  events: RawEvent[]
-  durationSec: number
-  videoWidth: number
-  videoHeight: number
-}

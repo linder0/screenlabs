@@ -198,24 +198,3 @@ export function trimClipOnTrack(
   })
   return changed ? { ...track, clips } : track
 }
-
-/** Adjust a clip's trim edge by dt seconds, clamped to the asset and neighbors. */
-export function trimClip(
-  clips: ClipDoc[],
-  id: string,
-  edge: 'in' | 'out',
-  dt: number,
-  assetDurationSec: number
-): ClipDoc[] {
-  return clips.map((c) => {
-    if (c.id !== id) return c
-    if (edge === 'in') {
-      const inSec = Math.min(Math.max(c.inSec + dt, 0), c.outSec - MIN_CLIP_LEN)
-      return { ...c, inSec }
-    }
-    // Still images have no intrinsic length; cap them generously instead.
-    const max = assetDurationSec > 0 ? assetDurationSec : 600
-    const outSec = Math.min(Math.max(c.outSec + dt, c.inSec + MIN_CLIP_LEN), max)
-    return { ...c, outSec }
-  })
-}

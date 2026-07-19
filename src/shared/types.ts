@@ -370,12 +370,6 @@ export interface NotchApi {
 // AI layer: transcription + agentic editing.
 // ---------------------------------------------------------------------------
 
-export interface TranscriptWord {
-  start: number
-  end: number
-  text: string
-}
-
 export interface TranscriptSegment {
   id: string
   /** Global timeline seconds at transcription time. */
