@@ -1,5 +1,8 @@
 import type { AssetRef, ClipDoc, LoadedAsset, TrackDoc } from '@shared/types'
 import type { StyleSettings } from '@/engine/types'
+import type { Sequence } from '@/engine/sequence'
+import type { TimelineTrack } from '../timeline/Timeline'
+import type { TimelineClip } from '../timeline/ClipsLane'
 
 // --- Layout constants --------------------------------------------------------
 
@@ -49,6 +52,59 @@ export const zoomGid = (clipId: string, zoomId: string): string => `${clipId}::$
 export const parseZoomGid = (g: string): [string, string] => {
   const i = g.indexOf('::')
   return [g.slice(0, i), g.slice(i + 2)]
+}
+
+/**
+ * Build the timeline view-model: overlay tracks (top-to-bottom = front-to-back,
+ * so reversed from document order) above the main track's ripple clips. Clips
+ * whose asset is missing are dropped.
+ */
+export function toTimelineTracks(
+  sequence: Sequence,
+  tracks: TrackDoc[],
+  assetsById: Map<string, LoadedAsset>
+): TimelineTrack[] {
+  const clipView = (doc: ClipDoc, offsetSec: number, durationSec: number): TimelineClip | null => {
+    const asset = assetsById.get(doc.assetId)
+    if (!asset) return null
+    return {
+      id: doc.id,
+      name: asset.name,
+      kind: asset.kind,
+      url: asset.url,
+      offsetSec,
+      durationSec,
+      inSec: doc.inSec,
+      outSec: doc.outSec,
+      width: asset.width,
+      height: asset.height,
+      hasAudio: asset.hasAudio,
+      assetDurationSec: asset.durationSec
+    }
+  }
+  const mainViews = sequence.clips
+    .map((rt) => clipView(rt.doc, rt.offsetSec, rt.durationSec))
+    .filter((c): c is TimelineClip => c !== null)
+  // Overlay tracks render above the main track, newest on top.
+  const overlayTracks = tracks
+    .filter((t) => t.kind === 'overlay')
+    .map((t) => ({
+      id: t.id,
+      name: t.name,
+      kind: 'overlay' as const,
+      hidden: t.hidden,
+      muted: t.muted,
+      locked: t.locked,
+      clips: t.clips
+        .map((c) => clipView(c, c.offsetSec ?? 0, Math.max(0, c.outSec - c.inSec)))
+        .filter((c): c is TimelineClip => c !== null)
+    }))
+    .reverse()
+  const main = mainOf(tracks)
+  return [
+    ...overlayTracks,
+    { id: main.id, name: main.name, kind: 'main' as const, hidden: main.hidden, muted: main.muted, locked: main.locked, clips: mainViews }
+  ]
 }
 
 /** Project a runtime asset down to its persisted reference. */

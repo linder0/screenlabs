@@ -40,7 +40,6 @@ import EditorHeader from './EditorHeader'
 import Inspector, { InspectorTabs, type TabId } from './inspector/Inspector'
 import MediaPanel from './MediaPanel'
 import { type TimelineTrack } from './timeline/Timeline'
-import type { TimelineClip } from './timeline/ClipsLane'
 import {
   collectClips,
   planDuplicate,
@@ -61,6 +60,7 @@ import {
   newTrackId,
   parseZoomGid,
   toRef,
+  toTimelineTracks,
   zoomGid,
   type EditorDoc,
   type ExportState
@@ -1012,49 +1012,10 @@ export default function EditScreen({
 
   // --- Derived view state ------------------------------------------------------------
 
-  const timelineTracks = useMemo<TimelineTrack[]>(() => {
-    const clipView = (doc: ClipDoc, offsetSec: number, durationSec: number): TimelineClip | null => {
-      const asset = assetsById.get(doc.assetId)
-      if (!asset) return null
-      return {
-        id: doc.id,
-        name: asset.name,
-        kind: asset.kind,
-        url: asset.url,
-        offsetSec,
-        durationSec,
-        inSec: doc.inSec,
-        outSec: doc.outSec,
-        width: asset.width,
-        height: asset.height,
-        hasAudio: asset.hasAudio,
-        assetDurationSec: asset.durationSec
-      }
-    }
-    const mainViews = sequence.clips
-      .map((rt) => clipView(rt.doc, rt.offsetSec, rt.durationSec))
-      .filter((c): c is TimelineClip => c !== null)
-    // Overlay tracks render above the main track, newest on top.
-    const overlayTracks = tracks
-      .filter((t) => t.kind === 'overlay')
-      .map((t) => ({
-        id: t.id,
-        name: t.name,
-        kind: 'overlay' as const,
-        hidden: t.hidden,
-        muted: t.muted,
-        locked: t.locked,
-        clips: t.clips
-          .map((c) => clipView(c, c.offsetSec ?? 0, Math.max(0, c.outSec - c.inSec)))
-          .filter((c): c is TimelineClip => c !== null)
-      }))
-      .reverse()
-    const main = mainOf(tracks)
-    return [
-      ...overlayTracks,
-      { id: main.id, name: main.name, kind: 'main' as const, hidden: main.hidden, muted: main.muted, locked: main.locked, clips: mainViews }
-    ]
-  }, [sequence, tracks, assetsById])
+  const timelineTracks = useMemo<TimelineTrack[]>(
+    () => toTimelineTracks(sequence, tracks, assetsById),
+    [sequence, tracks, assetsById]
+  )
 
   const selectedClip = allClips(tracks).find((c) => c.id === selectedClipId) ?? null
   const focusedAsset = assets.find((asset) => asset.id === focusedAssetId) ?? null
