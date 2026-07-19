@@ -45,6 +45,13 @@ export { newClipId, newTrackId } from '@/engine/ids'
 
 export const mainOf = (tracks: TrackDoc[]): TrackDoc => tracks.find((t) => t.kind === 'main') ?? tracks[0]
 
+/** Whether the element is a text field or contenteditable, so editor shortcuts
+ * defer to native text editing. */
+export const isEditableTarget = (el: Element | null): boolean =>
+  el instanceof HTMLInputElement ||
+  el instanceof HTMLTextAreaElement ||
+  (el instanceof HTMLElement && el.isContentEditable)
+
 export const allClips = (tracks: TrackDoc[]): ClipDoc[] => tracks.flatMap((t) => t.clips)
 
 /** Zooms are addressed globally as clipId::zoomId (split clips share zoom ids). */

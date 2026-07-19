@@ -55,6 +55,7 @@ import {
   clamp,
   FRAME_STEP_SEC,
   IMAGE_CLIP_SEC,
+  isEditableTarget,
   mainOf,
   newClipId,
   newTrackId,
@@ -496,11 +497,7 @@ export default function EditScreen({
    * native behavior, mirroring how undo/redo route through runHistoryAction. */
   const runClipboardAction = useCallback(
     (action: 'cut' | 'copy' | 'duplicate'): void => {
-      const active = document.activeElement
-      const isTextEditor =
-        active instanceof HTMLInputElement ||
-        active instanceof HTMLTextAreaElement ||
-        (active instanceof HTMLElement && active.isContentEditable)
+      const isTextEditor = isEditableTarget(document.activeElement)
       const selection = window.getSelection()
       const hasTextSelection = selection != null && !selection.isCollapsed
       if (action !== 'duplicate' && (isTextEditor || hasTextSelection)) {
@@ -906,12 +903,7 @@ export default function EditScreen({
   selectedZoomIdRef.current = selectedZoomId
   const runHistoryAction = useCallback(
     (action: 'undo' | 'redo'): void => {
-      const active = document.activeElement
-      const isTextEditor =
-        active instanceof HTMLInputElement ||
-        active instanceof HTMLTextAreaElement ||
-        (active instanceof HTMLElement && active.isContentEditable)
-      if (isTextEditor) {
+      if (isEditableTarget(document.activeElement)) {
         document.execCommand(action)
         return
       }
