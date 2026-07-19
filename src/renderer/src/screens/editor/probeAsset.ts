@@ -9,6 +9,20 @@ export async function probeAsset(asset: LoadedAsset): Promise<LoadedAsset> {
     await img.decode()
     return { ...asset, width: img.naturalWidth, height: img.naturalHeight }
   }
+  if (asset.kind === 'audio') {
+    if (asset.durationSec > 0) return asset
+    const audio = document.createElement('audio')
+    audio.src = asset.url
+    audio.preload = 'metadata'
+    await new Promise<void>((resolve, reject) => {
+      audio.onloadedmetadata = () => resolve()
+      audio.onerror = () => reject(new Error(`Could not read ${asset.name}`))
+    })
+    const durationSec = Number.isFinite(audio.duration) ? audio.duration : 0
+    audio.removeAttribute('src')
+    audio.load()
+    return { ...asset, width: 0, height: 0, durationSec, hasAudio: true }
+  }
   if (asset.width > 0 && asset.durationSec > 0) return asset
   const video = document.createElement('video')
   video.src = asset.url

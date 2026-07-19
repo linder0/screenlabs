@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { AssetKind } from '@shared/types'
 import { ensurePoster } from '@/util/posters'
+import { MicIcon } from '@/components/icons'
 import { cn } from '@/ui'
 
 /**
@@ -32,7 +33,7 @@ export default function PosterThumb({
   const [url, setUrl] = useState<string | null>(posterUrl ?? (kind === 'image' ? videoUrl : null))
 
   useEffect(() => {
-    if (url || !videoUrl || kind === 'image') return
+    if (url || !videoUrl || kind === 'image' || kind === 'audio') return
     let active = true
     void ensurePoster({ id, kind, source, projectFolder, videoUrl }).then((generated) => {
       if (active && generated) setUrl(generated)
@@ -42,6 +43,18 @@ export default function PosterThumb({
     }
   }, [url, id, kind, source, projectFolder, videoUrl])
 
-  if (!url) return <div className={cn('bg-panel-2', className)} aria-label={alt} />
+  if (!url) {
+    if (kind === 'audio') {
+      return (
+        <div
+          className={cn('flex items-center justify-center bg-[#2f2a44] text-fg-dim', className)}
+          aria-label={alt}
+        >
+          <MicIcon size={14} />
+        </div>
+      )
+    }
+    return <div className={cn('bg-panel-2', className)} aria-label={alt} />
+  }
   return <img src={url} alt={alt} className={cn('object-cover', className)} draggable={false} />
 }

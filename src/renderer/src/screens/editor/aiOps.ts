@@ -71,7 +71,7 @@ export function reduceAiOps(
       case 'trimClip': {
         clips = clips.map((c) => {
           if (c.id !== op.clipId) return c
-          const asset = assetsById.get(c.assetId)
+          const asset = c.assetId ? assetsById.get(c.assetId) : undefined
           const max = asset && asset.durationSec > 0 ? asset.durationSec : 600
           const inSec = op.inSec != null ? clamp(op.inSec, 0, c.outSec - MIN_CLIP_LEN) : c.inSec
           const outSec = op.outSec != null ? clamp(op.outSec, inSec + MIN_CLIP_LEN, max) : c.outSec

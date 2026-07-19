@@ -236,6 +236,9 @@ export const ImageIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
     </>
   )
 
+export const TextIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(size, <path d="M5 5h14M12 5v14M9 19h6" />, { strokeLinecap: 'round', strokeLinejoin: 'round' })
+
 export const PlusIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
   svg(size, <path d="M12 5v14M5 12h14" />, { strokeLinecap: 'round' })
 

@@ -72,7 +72,26 @@ export function toTimelineTracks(
   assetsById: Map<string, LoadedAsset>
 ): TimelineTrack[] {
   const clipView = (doc: ClipDoc, offsetSec: number, durationSec: number): TimelineClip | null => {
-    const asset = assetsById.get(doc.assetId)
+    if (doc.text != null) {
+      const label = doc.text.text.split('\n')[0] || 'Text'
+      return {
+        id: doc.id,
+        name: label,
+        kind: 'image',
+        url: '',
+        offsetSec,
+        durationSec,
+        inSec: doc.inSec,
+        outSec: doc.outSec,
+        width: 0,
+        height: 0,
+        hasAudio: false,
+        assetDurationSec: 0,
+        isText: true,
+        accentColor: doc.text.color
+      }
+    }
+    const asset = doc.assetId ? assetsById.get(doc.assetId) : undefined
     if (!asset) return null
     return {
       id: doc.id,

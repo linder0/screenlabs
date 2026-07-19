@@ -32,7 +32,8 @@ const FOLDER_INDENT = 12
 const GROUPS: { kind: AssetKind; label: string }[] = [
   { kind: 'recording', label: 'Recordings' },
   { kind: 'video', label: 'Videos' },
-  { kind: 'image', label: 'Images' }
+  { kind: 'image', label: 'Images' },
+  { kind: 'audio', label: 'Voiceovers' }
 ]
 
 function beginAssetDrag(event: React.DragEvent<HTMLElement>, assetId: string): void {

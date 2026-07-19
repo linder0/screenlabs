@@ -1,4 +1,4 @@
-import type { ClipDoc, LoadedAsset, OverlayTransform, TrackDoc } from '@shared/types'
+import type { ClipDoc, LoadedAsset, OverlayTransform, TextContent, TrackDoc } from '@shared/types'
 import { analyzeEvents, type AttentionSegment } from './analyzer'
 import { planCameraFromRegions, type CameraPlan } from './camera'
 import { buildCursorTrack, type CursorTrack } from './cursor'
@@ -50,10 +50,14 @@ export interface ClipHit {
   sourceT: number
 }
 
-/** A free-positioned clip on an overlay track. */
+/** A free-positioned clip on an overlay track. Either a media element (with an
+ * `asset`) or a text element (with `text` and no asset). */
 export interface OverlayRuntime {
   doc: ClipDoc
-  asset: LoadedAsset
+  /** Media source. Undefined for text overlays. */
+  asset?: LoadedAsset
+  /** Text content. Present only for text overlays. */
+  text?: TextContent
   track: TrackDoc
   offsetSec: number
   durationSec: number
@@ -108,7 +112,7 @@ export function buildSequence(
   const runtimes: ClipRuntime[] = []
   let offset = 0
   for (const doc of main?.clips ?? []) {
-    const asset = assetsById.get(doc.assetId)
+    const asset = doc.assetId ? assetsById.get(doc.assetId) : undefined
     if (!asset) continue
     const durationSec = Math.max(0, doc.outSec - doc.inSec)
     if (durationSec <= 0) continue
@@ -119,8 +123,8 @@ export function buildSequence(
       durationSec,
       // The camera plans over source time; outSec bounds the zoom-out check.
       camera: planCameraFromRegions(clipZooms(doc), doc.outSec),
-      cursor: analyses.get(doc.assetId)?.cursor ?? null,
-      keystrokes: analyses.get(doc.assetId)?.keystrokes ?? null
+      cursor: analyses.get(asset.id)?.cursor ?? null,
+      keystrokes: analyses.get(asset.id)?.keystrokes ?? null
     })
     offset += durationSec
   }
@@ -129,10 +133,22 @@ export function buildSequence(
   for (const track of tracks) {
     if (track.kind !== 'overlay') continue
     for (const doc of track.clips) {
-      const asset = assetsById.get(doc.assetId)
-      if (!asset) continue
       const clipDur = Math.max(0, doc.outSec - doc.inSec)
       if (clipDur <= 0) continue
+      if (doc.text != null) {
+        // Text overlay: no media asset; content drives the draw.
+        overlays.push({
+          doc,
+          text: doc.text,
+          track,
+          offsetSec: Math.max(0, doc.offsetSec ?? 0),
+          durationSec: clipDur,
+          transform: doc.transform ?? DEFAULT_OVERLAY_TRANSFORM
+        })
+        continue
+      }
+      const asset = doc.assetId ? assetsById.get(doc.assetId) : undefined
+      if (!asset) continue
       overlays.push({
         doc,
         asset,

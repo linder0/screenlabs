@@ -137,7 +137,7 @@ export interface RecordingInfo {
 // media assets and an ordered list of timeline clips.
 // ---------------------------------------------------------------------------
 
-export type AssetKind = 'recording' | 'video' | 'image'
+export type AssetKind = 'recording' | 'video' | 'image' | 'audio'
 
 /** A user-created, virtual folder in the project's media bin. Folders can nest:
  * `parentId` points at the containing folder (omitted/unknown means top level). */
@@ -194,6 +194,27 @@ export interface SourceCrop {
 /** Backwards-compatible name used by overlay transforms. */
 export type OverlayCrop = SourceCrop
 
+/** Text content for a text overlay element (Canva-like titles/captions).
+ * Text elements are asset-less overlay clips: position comes from
+ * `OverlayTransform.cx/cy` and size from `fontSizeRel`; the box auto-measures. */
+export interface TextContent {
+  /** The rendered string. May contain newlines for multi-line text. */
+  text: string
+  /** CSS font-family stack. */
+  fontFamily: string
+  /** Font size as a fraction of a 1080p-reference canvas height. */
+  fontSizeRel: number
+  /** CSS color for the glyphs. */
+  color: string
+  bold?: boolean
+  italic?: boolean
+  align?: 'left' | 'center' | 'right'
+  /** Optional background fill behind the text (CSS color). */
+  background?: string
+  /** Padding around the text, as a fraction of a 1080p-reference height. */
+  paddingRel?: number
+}
+
 /** Normalized placement of an overlay clip within the output canvas. */
 export interface OverlayTransform {
   /** Center, 0..1 of canvas width/height. */
@@ -207,10 +228,12 @@ export interface OverlayTransform {
   crop?: OverlayCrop
 }
 
-/** A clip on the timeline: a trimmed window into an asset. */
+/** A clip on the timeline: a trimmed window into an asset, or a text element.
+ * A clip is a text element iff `text` is set (then `assetId` is omitted). */
 export interface ClipDoc {
   id: string
-  assetId: string
+  /** Media source. Omitted for text elements. */
+  assetId?: string
   /** Trim range within the asset, seconds (source time). */
   inSec: number
   outSec: number
@@ -224,6 +247,8 @@ export interface ClipDoc {
   offsetSec?: number
   /** Overlay tracks only: placement over the scene. */
   transform?: OverlayTransform
+  /** Text overlay content. Present only for text elements (asset-less clips). */
+  text?: TextContent
 }
 
 /** A timeline track. The main track ripples clips end-to-end and drives the
@@ -406,6 +431,9 @@ export interface ProjectApi {
   importClipboard(folder: string): Promise<LoadedAsset[]>
   /** Move a finished capture into this project package and return its asset. */
   loadRecordingAsset(projectFolder: string, recordingFolder: string): Promise<LoadedAsset | null>
+  /** Write a recorded audio blob (e.g. a voiceover) into the project and return
+   * its asset. Duration/dimensions are probed by the renderer afterwards. */
+  saveAudioCapture(folder: string, data: ArrayBuffer, name?: string): Promise<LoadedAsset | null>
   saveTranscript(folder: string, transcript: Transcript): Promise<void>
   loadTranscript(folder: string): Promise<Transcript | null>
   /** Persist a generated thumbnail for an asset; returns its media:// URL. */

@@ -1,5 +1,16 @@
-import { RedoIcon, ScissorsIcon, TrashIcon, UndoIcon, ZoomFitIcon, ZoomInIcon, ZoomOutIcon } from '@/components/icons'
+import {
+  MicIcon,
+  RecordIcon,
+  RedoIcon,
+  ScissorsIcon,
+  TrashIcon,
+  UndoIcon,
+  ZoomFitIcon,
+  ZoomInIcon,
+  ZoomOutIcon
+} from '@/components/icons'
 import { RangeInput } from '@/ui'
+import { formatTime } from '@/util/format'
 import { clamp } from '@/util/math'
 
 interface TimelineToolbarProps {
@@ -11,6 +22,12 @@ interface TimelineToolbarProps {
   canUndo: boolean
   onRedo: () => void
   canRedo: boolean
+  /** Open the recorder widget to append another screen clip. */
+  onRecordClip: () => void
+  voiceoverRecording: boolean
+  voiceoverElapsed: number
+  onStartVoiceover: () => void
+  onStopVoiceover: () => void
   /** Horizontal timeline zoom (1 = fit whole timeline). */
   zoom: number
   minZoom: number
@@ -35,6 +52,11 @@ export default function TimelineToolbar({
   canUndo,
   onRedo,
   canRedo,
+  onRecordClip,
+  voiceoverRecording,
+  voiceoverElapsed,
+  onStartVoiceover,
+  onStopVoiceover,
   zoom,
   minZoom,
   maxZoom,
@@ -73,6 +95,41 @@ export default function TimelineToolbar({
       >
         <TrashIcon size={15} />
       </button>
+
+      <span className={DIVIDER} />
+
+      <button
+        type="button"
+        className={BTN}
+        onClick={onRecordClip}
+        disabled={voiceoverRecording}
+        title="Record another screen clip"
+        aria-label="Record another screen clip"
+      >
+        <RecordIcon size={15} />
+      </button>
+      {voiceoverRecording ? (
+        <button
+          type="button"
+          className="flex h-7 flex-none items-center gap-1.5 rounded-md bg-rec/15 px-2 text-[11px] font-medium text-rec transition-colors hover:bg-rec/25"
+          onClick={onStopVoiceover}
+          title="Stop voiceover recording"
+          aria-label="Stop voiceover recording"
+        >
+          <span className="h-2.5 w-2.5 flex-none animate-pulse rounded-[2px] bg-rec" />
+          <span className="tabular-nums">{formatTime(voiceoverElapsed)}</span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          className={BTN}
+          onClick={onStartVoiceover}
+          title="Record a voiceover at the playhead"
+          aria-label="Record a voiceover at the playhead"
+        >
+          <MicIcon size={15} />
+        </button>
+      )}
 
       <div className="ml-auto flex items-center gap-1.5">
         <button

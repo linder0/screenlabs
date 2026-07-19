@@ -1095,6 +1095,14 @@ app.whenReady().then(() => {
       return null
     }
   })
+  ipcMain.handle('project:save-audio-capture', async (_e, folder: string, data: ArrayBuffer, name?: string) => {
+    try {
+      return await projects.saveAudioCapture(folder, data, name)
+    } catch (err) {
+      console.error('failed to save audio capture', err)
+      return null
+    }
+  })
   ipcMain.handle('project:save-transcript', (_e, folder: string, transcript: Transcript) =>
     projects.saveTranscript(folder, transcript)
   )

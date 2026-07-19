@@ -11,11 +11,61 @@ import {
 import { normalizeSourceCrop } from '@/engine/crop'
 import { computeCardLayout } from '@/engine/layout'
 import type { Sequence } from '@/engine/sequence'
+import { gridCellPx, type SnapGuide } from '@/engine/snap'
 import type { StyleSettings } from '@/engine/types'
 import type { useMediaPool } from '@/util/useMediaPool'
 import { clamp } from './model'
 
 type MediaPool = ReturnType<typeof useMediaPool>
+
+/** Editor-only preview grid + active alignment guides (never drawn on export). */
+function drawGridAndGuides(
+  ctx: CanvasRenderingContext2D,
+  canvasWidth: number,
+  canvasHeight: number,
+  gridEnabled: boolean,
+  guides: SnapGuide[]
+): void {
+  const refScale = canvasHeight / 1080
+  if (gridEnabled) {
+    const cell = gridCellPx(canvasWidth)
+    if (cell > 1) {
+      ctx.save()
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)'
+      ctx.lineWidth = Math.max(1, refScale)
+      for (let x = cell; x < canvasWidth - 0.5; x += cell) {
+        ctx.beginPath()
+        ctx.moveTo(x, 0)
+        ctx.lineTo(x, canvasHeight)
+        ctx.stroke()
+      }
+      for (let y = cell; y < canvasHeight - 0.5; y += cell) {
+        ctx.beginPath()
+        ctx.moveTo(0, y)
+        ctx.lineTo(canvasWidth, y)
+        ctx.stroke()
+      }
+      ctx.restore()
+    }
+  }
+  if (guides.length > 0) {
+    ctx.save()
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.95)'
+    ctx.lineWidth = Math.max(1, 1.5 * refScale)
+    for (const g of guides) {
+      ctx.beginPath()
+      if (g.axis === 'x') {
+        ctx.moveTo(g.pos, 0)
+        ctx.lineTo(g.pos, canvasHeight)
+      } else {
+        ctx.moveTo(0, g.pos)
+        ctx.lineTo(canvasWidth, g.pos)
+      }
+      ctx.stroke()
+    }
+    ctx.restore()
+  }
+}
 
 export interface PlaybackEngineDeps {
   sequence: Sequence
@@ -33,6 +83,10 @@ export interface PlaybackEngineDeps {
   cropModeClipIdRef: RefObject<string | null>
   screenCropModeRef: RefObject<boolean>
   screenCropDraftRef: RefObject<SourceCrop | null>
+  /** Preview grid toggle (editor-only draw + snap targets). */
+  gridEnabledRef?: RefObject<boolean>
+  /** Active alignment guides to draw during a drag (editor-only). */
+  snapGuidesRef?: RefObject<SnapGuide[]>
 }
 
 export interface PlaybackEngine {
@@ -71,7 +125,9 @@ export function usePlaybackEngine({
   selectedClipIdsRef,
   cropModeClipIdRef,
   screenCropModeRef,
-  screenCropDraftRef
+  screenCropDraftRef,
+  gridEnabledRef,
+  snapGuidesRef
 }: PlaybackEngineDeps): PlaybackEngine {
   const [playing, setPlaying] = useState(false)
   const playingRef = useRef(false)
@@ -92,6 +148,7 @@ export function usePlaybackEngine({
       // assetId -> playback intent at t. Main wins if an asset appears twice.
       const active = new Map<string, { sourceT: number; volume: number; muted: boolean; isMain: boolean }>()
       for (const { overlay, sourceT } of seq.overlaysAt(t)) {
+        if (!overlay.asset) continue
         active.set(overlay.asset.id, {
           sourceT,
           volume: clamp(overlay.doc.volume ?? 1, 0, 1),
@@ -111,7 +168,7 @@ export function usePlaybackEngine({
       for (const pooled of pool.all()) {
         const intent = active.get(pooled.asset.id)
         if (!intent) {
-          for (const el of [pooled.video, pooled.mic, pooled.camera]) {
+          for (const el of [pooled.video, pooled.audio, pooled.mic, pooled.camera]) {
             if (el && !el.paused) el.pause()
           }
           continue
@@ -120,12 +177,17 @@ export function usePlaybackEngine({
           pooled.video.muted = intent.muted
           pooled.video.volume = intent.volume
         }
+        if (pooled.audio) {
+          pooled.audio.muted = intent.muted
+          pooled.audio.volume = intent.volume
+        }
         if (pooled.mic) {
           pooled.mic.muted = !intent.isMain || styleRef.current.muteMic || seq.mainMuted
           pooled.mic.volume = intent.volume
         }
-        // Companion tracks only follow the main clip.
-        const els = intent.isMain ? [pooled.video, pooled.mic, pooled.camera] : [pooled.video]
+        // Companion tracks only follow the main clip; audio-only assets carry
+        // their own primary clock.
+        const els = intent.isMain ? [pooled.video, pooled.mic, pooled.camera] : [pooled.video, pooled.audio]
         for (const el of els) {
           if (!el) continue
           if (Math.abs(el.currentTime - intent.sourceT) > 0.05) {
@@ -225,6 +287,19 @@ export function usePlaybackEngine({
       const selectionColor = theme.getPropertyValue('--color-fg').trim() || '#f2f2ec'
       const selectionHandleOutline = theme.getPropertyValue('--color-bg').trim() || '#0a0a09'
       for (const { overlay, sourceT } of sequence.overlaysAt(t)) {
+        const selected = selectedClipIdsRef.current?.includes(overlay.doc.id) ?? false
+        if (overlay.text) {
+          overlayDraws.push({
+            kind: 'text',
+            text: overlay.text,
+            ...overlay.transform,
+            selected,
+            selectionColor,
+            selectionHandleOutline
+          })
+          continue
+        }
+        if (!overlay.asset) continue
         const oPooled = pool.get(overlay.asset.id)
         if (!oPooled || !pool.readyIds.has(overlay.asset.id)) continue
         const oSource = oPooled.video ?? oPooled.image
@@ -241,7 +316,7 @@ export function usePlaybackEngine({
           sourceWidth: overlay.asset.width,
           sourceHeight: overlay.asset.height,
           ...overlay.transform,
-          selected: selectedClipIdsRef.current?.includes(overlay.doc.id) ?? false,
+          selected,
           cropEditing: overlay.doc.id === cropModeClipIdRef.current,
           selectionColor,
           selectionHandleOutline
@@ -251,6 +326,13 @@ export function usePlaybackEngine({
       if (!hit || !source) {
         fillBackground(ctx, canvas.width, canvas.height, styleRef.current.background)
         drawOverlays(ctx, overlayDraws, canvas.width, canvas.height)
+        drawGridAndGuides(
+          ctx,
+          canvas.width,
+          canvas.height,
+          gridEnabledRef?.current ?? false,
+          snapGuidesRef?.current ?? []
+        )
         return
       }
       if (screenCropModeRef.current) {
@@ -317,6 +399,13 @@ export function usePlaybackEngine({
         webcam,
         overlayDraws
       )
+      drawGridAndGuides(
+        ctx,
+        canvas.width,
+        canvas.height,
+        gridEnabledRef?.current ?? false,
+        snapGuidesRef?.current ?? []
+      )
     }
 
     const loop = (): void => {
@@ -375,6 +464,31 @@ export function usePlaybackEngine({
           setTime(timeRef.current)
         }
         dirtyRef.current = true
+      }
+      // Audio-only overlays (voiceovers) have no video clock and can begin
+      // between clip boundaries, so syncToTime alone may never start them.
+      // Reconcile their playback against the playhead every frame.
+      const activeAudio = new Set<string>()
+      for (const { overlay, sourceT } of sequence.overlaysAt(timeRef.current)) {
+        if (!overlay.asset) continue
+        const audio = pool.get(overlay.asset.id)?.audio
+        if (!audio) continue
+        activeAudio.add(overlay.asset.id)
+        if (playingRef.current) {
+          if (Math.abs(audio.currentTime - sourceT) > 0.25) {
+            try {
+              audio.currentTime = sourceT
+            } catch {
+              // Not seekable yet.
+            }
+          }
+          if (audio.paused) void audio.play().catch(() => {})
+        } else if (!audio.paused) {
+          audio.pause()
+        }
+      }
+      for (const pooled of pool.all()) {
+        if (pooled.audio && !pooled.audio.paused && !activeAudio.has(pooled.asset.id)) pooled.audio.pause()
       }
       if (canvas && ctx && dirtyRef.current) {
         drawFrame(ctx, canvas)

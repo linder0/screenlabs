@@ -54,6 +54,7 @@ const projects: ProjectApi = {
   importClipboard: (folder) => ipcRenderer.invoke('project:import-clipboard', folder),
   loadRecordingAsset: (projectFolder, recordingFolder) =>
     ipcRenderer.invoke('project:load-recording-asset', projectFolder, recordingFolder),
+  saveAudioCapture: (folder, data, name) => ipcRenderer.invoke('project:save-audio-capture', folder, data, name),
   saveTranscript: (folder, transcript) => ipcRenderer.invoke('project:save-transcript', folder, transcript),
   loadTranscript: (folder) => ipcRenderer.invoke('project:load-transcript', folder),
   savePoster: (asset, data) => ipcRenderer.invoke('project:save-poster', asset, data),

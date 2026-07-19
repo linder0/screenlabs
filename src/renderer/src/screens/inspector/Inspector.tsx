@@ -8,6 +8,7 @@ import { CursorPanel } from './panels/CursorPanel'
 import { TranscriptPanel } from './panels/TranscriptPanel'
 import { AudioPanel } from './panels/AudioPanel'
 import { CameraPanel } from './panels/CameraPanel'
+import { ElementPanel } from './panels/ElementPanel'
 import { AiPanel } from './panels/AiPanel'
 
 export { InspectorTabs } from './InspectorTabs'
@@ -28,6 +29,7 @@ export interface InspectorProps {
   onRedetectZooms: () => void
   selectedClip: ClipDoc | null
   onSetClipVolume: (clipId: string, volume: number) => void
+  onPatchClip: (clipId: string, fn: (c: ClipDoc) => ClipDoc) => void
   hasWebcam: boolean
   ai: AiController
 }
@@ -48,6 +50,7 @@ export default function Inspector({
   onRedetectZooms,
   selectedClip,
   onSetClipVolume,
+  onPatchClip,
   hasWebcam,
   ai
 }: InspectorProps): React.JSX.Element {
@@ -75,6 +78,7 @@ export default function Inspector({
       {tab === 'audio' && (
         <AudioPanel style={style} set={set} selectedClip={selectedClip} onSetClipVolume={onSetClipVolume} />
       )}
+      {tab === 'element' && <ElementPanel clip={selectedClip} onPatchClip={onPatchClip} />}
       {tab === 'transcript' && <TranscriptPanel ai={ai} currentTime={currentTime} onSeek={onSeek} />}
       {tab === 'ai' && <AiPanel ai={ai} />}
     </div>

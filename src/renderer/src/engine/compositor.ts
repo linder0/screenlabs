@@ -3,7 +3,7 @@ import { drawCursor, drawRipple } from './cursor'
 import { normalizeSourceCrop } from './crop'
 import { computeCardLayout, videoPointToCanvas, type CardLayout } from './layout'
 import type { SceneFrame, StyleSettings } from './types'
-import type { OverlayCrop, SourceCrop } from '@shared/types'
+import type { OverlayCrop, SourceCrop, TextContent } from '@shared/types'
 
 /** A webcam frame source to composite as a floating bubble. */
 export interface WebcamOverlay {
@@ -12,17 +12,23 @@ export interface WebcamOverlay {
   sourceHeight: number
 }
 
-/** An overlay-track clip to composite above the scene (picture-in-picture). */
+/** An overlay-track element to composite above the scene: either a media
+ * picture-in-picture (`source`) or a text element (`text`). */
 export interface OverlayDraw {
-  source: CanvasImageSource
-  sourceWidth: number
-  sourceHeight: number
+  /** 'media' (default) draws `source`; 'text' draws `text`. */
+  kind?: 'media' | 'text'
+  /** Media source (omit for text). */
+  source?: CanvasImageSource
+  sourceWidth?: number
+  sourceHeight?: number
+  /** Text content (omit for media). */
+  text?: TextContent
   /** Normalized center within the canvas. */
   cx: number
   cy: number
-  /** Height as a fraction of canvas height. */
+  /** Height as a fraction of canvas height (media only). */
   scale: number
-  /** Horizontal stretch multiplier; 1 preserves source aspect. */
+  /** Horizontal stretch multiplier; 1 preserves source aspect (media only). */
   widthScale?: number
   /** Non-destructive source crop, normalized to the source dimensions. */
   crop?: OverlayCrop
@@ -37,6 +43,53 @@ export interface OverlayDraw {
 
 export function normalizedOverlayCrop(crop?: OverlayCrop): OverlayCrop {
   return normalizeSourceCrop(crop)
+}
+
+/** Default text styling for new text elements. */
+export const DEFAULT_TEXT_FONT = "-apple-system, 'SF Pro Display', 'Helvetica Neue', system-ui, sans-serif"
+
+/** Resolve the CSS font shorthand for a text overlay at a given pixel size. */
+function textFont(text: TextContent, fontPx: number): string {
+  const weight = text.bold ? '700' : '400'
+  const style = text.italic ? 'italic ' : ''
+  return `${style}${weight} ${fontPx}px ${text.fontFamily || DEFAULT_TEXT_FONT}`
+}
+
+export interface TextLayout {
+  x: number
+  y: number
+  w: number
+  h: number
+  fontPx: number
+  padding: number
+  lineHeight: number
+  lines: string[]
+}
+
+/**
+ * Measure a text overlay's box in canvas pixels. Shared by drawing and
+ * hit-testing so the selection box always matches what's painted. `fontSizeRel`
+ * is a fraction of canvas height, so text scales with the output resolution.
+ */
+export function measureTextOverlay(
+  ctx: CanvasRenderingContext2D,
+  o: Pick<OverlayDraw, 'text' | 'cx' | 'cy'>,
+  canvasWidth: number,
+  canvasHeight: number
+): TextLayout {
+  const text = o.text!
+  const fontPx = Math.max(6, (text.fontSizeRel || 0.06) * canvasHeight)
+  const padding = text.paddingRel != null ? text.paddingRel * canvasHeight : 0.28 * fontPx
+  const lineHeight = fontPx * 1.25
+  const lines = (text.text.length > 0 ? text.text : ' ').split('\n')
+  ctx.save()
+  ctx.font = textFont(text, fontPx)
+  let maxW = 0
+  for (const line of lines) maxW = Math.max(maxW, ctx.measureText(line || ' ').width)
+  ctx.restore()
+  const w = maxW + padding * 2
+  const h = lines.length * lineHeight + padding * 2
+  return { x: o.cx * canvasWidth - w / 2, y: o.cy * canvasHeight - h / 2, w, h, fontPx, padding, lineHeight, lines }
 }
 
 /**
@@ -229,7 +282,41 @@ export function drawSourceCropEditor(
   ctx.restore()
 }
 
-/** Composite overlay-track clips: rounded, shadowed picture-in-picture cards. */
+/** Draw a text overlay: optional rounded background box then the glyphs. */
+function drawTextOverlay(
+  ctx: CanvasRenderingContext2D,
+  o: OverlayDraw,
+  canvasWidth: number,
+  canvasHeight: number
+): void {
+  const text = o.text!
+  const box = measureTextOverlay(ctx, o, canvasWidth, canvasHeight)
+  const refScale = canvasHeight / 1080
+
+  ctx.save()
+  if (text.background) {
+    const radius = Math.min(12 * refScale, box.w / 2, box.h / 2)
+    const bg = new Path2D()
+    bg.roundRect(box.x, box.y, box.w, box.h, radius)
+    ctx.fillStyle = text.background
+    ctx.fill(bg)
+  }
+  ctx.font = textFont(text, box.fontPx)
+  ctx.textBaseline = 'middle'
+  const align = text.align ?? 'center'
+  ctx.textAlign = align
+  ctx.fillStyle = text.color || '#ffffff'
+  const innerLeft = box.x + box.padding
+  const innerRight = box.x + box.w - box.padding
+  const textX = align === 'left' ? innerLeft : align === 'right' ? innerRight : box.x + box.w / 2
+  for (let i = 0; i < box.lines.length; i++) {
+    const ly = box.y + box.padding + box.lineHeight * (i + 0.5)
+    ctx.fillText(box.lines[i], textX, ly)
+  }
+  ctx.restore()
+}
+
+/** Composite overlay-track elements: media PiP cards and text elements. */
 export function drawOverlays(
   ctx: CanvasRenderingContext2D,
   overlays: OverlayDraw[],
@@ -238,79 +325,105 @@ export function drawOverlays(
 ): void {
   const refScale = canvasHeight / 1080
   for (const o of overlays) {
-    if (o.sourceWidth <= 0 || o.sourceHeight <= 0) continue
-    const crop = normalizedOverlayCrop(o.crop)
-    const h = Math.max(16, o.scale * canvasHeight)
-    const w = h * ((o.sourceWidth * crop.width) / (o.sourceHeight * crop.height)) * (o.widthScale ?? 1)
-    const x = o.cx * canvasWidth - w / 2
-    const y = o.cy * canvasHeight - h / 2
-    const radius = Math.min(10 * refScale, w / 2, h / 2)
-    const path = new Path2D()
-    path.roundRect(x, y, w, h, radius)
+    let rect: { x: number; y: number; w: number; h: number }
 
-    ctx.save()
-    ctx.shadowColor = 'rgba(0,0,0,0.4)'
-    ctx.shadowBlur = 24 * refScale
-    ctx.shadowOffsetY = 10 * refScale
-    ctx.fillStyle = '#000'
-    ctx.fill(path)
-    ctx.restore()
+    if (o.kind === 'text' || o.text) {
+      drawTextOverlay(ctx, o, canvasWidth, canvasHeight)
+      rect = measureTextOverlay(ctx, o, canvasWidth, canvasHeight)
+    } else {
+      if (!o.source || !o.sourceWidth || !o.sourceHeight || o.sourceWidth <= 0 || o.sourceHeight <= 0) continue
+      const crop = normalizedOverlayCrop(o.crop)
+      const h = Math.max(16, o.scale * canvasHeight)
+      const w = h * ((o.sourceWidth * crop.width) / (o.sourceHeight * crop.height)) * (o.widthScale ?? 1)
+      const x = o.cx * canvasWidth - w / 2
+      const y = o.cy * canvasHeight - h / 2
+      const radius = Math.min(10 * refScale, w / 2, h / 2)
+      const path = new Path2D()
+      path.roundRect(x, y, w, h, radius)
 
-    ctx.save()
-    ctx.clip(path)
-    ctx.drawImage(
-      o.source,
-      crop.x * o.sourceWidth,
-      crop.y * o.sourceHeight,
-      crop.width * o.sourceWidth,
-      crop.height * o.sourceHeight,
-      x,
-      y,
-      w,
-      h
-    )
-    ctx.restore()
+      ctx.save()
+      ctx.shadowColor = 'rgba(0,0,0,0.4)'
+      ctx.shadowBlur = 24 * refScale
+      ctx.shadowOffsetY = 10 * refScale
+      ctx.fillStyle = '#000'
+      ctx.fill(path)
+      ctx.restore()
+
+      ctx.save()
+      ctx.clip(path)
+      ctx.drawImage(
+        o.source,
+        crop.x * o.sourceWidth,
+        crop.y * o.sourceHeight,
+        crop.width * o.sourceWidth,
+        crop.height * o.sourceHeight,
+        x,
+        y,
+        w,
+        h
+      )
+      ctx.restore()
+      rect = { x, y, w, h }
+    }
 
     if (o.selected) {
-      ctx.save()
-      ctx.strokeStyle = o.selectionColor ?? '#f2f2ec'
-      ctx.lineWidth = Math.max(1.5, 2 * refScale)
-      ctx.stroke(path)
-      const handleSize = Math.max(8, 10 * refScale)
-      const points = [
-        [x, y],
-        [x + w / 2, y],
-        [x + w, y],
-        [x + w, y + h / 2],
-        [x + w, y + h],
-        [x + w / 2, y + h],
-        [x, y + h],
-        [x, y + h / 2]
-      ]
-      ctx.fillStyle = o.selectionColor ?? '#f2f2ec'
-      ctx.strokeStyle = o.selectionHandleOutline ?? '#0a0a09'
-      ctx.lineWidth = Math.max(1, refScale)
-      for (const [hx, hy] of points) {
-        ctx.beginPath()
-        ctx.rect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize)
-        ctx.fill()
-        ctx.stroke()
-      }
-      ctx.restore()
+      drawSelectionHandles(ctx, rect, refScale, o.selectionColor, o.selectionHandleOutline)
     }
   }
 }
 
-/** Canvas-pixel rect an overlay draws into (for preview hit-testing). */
+/** Selection outline plus 8 resize handles around a rect (editor only). */
+function drawSelectionHandles(
+  ctx: CanvasRenderingContext2D,
+  rect: { x: number; y: number; w: number; h: number },
+  refScale: number,
+  selectionColor = '#f2f2ec',
+  handleOutline = '#0a0a09'
+): void {
+  const { x, y, w, h } = rect
+  ctx.save()
+  ctx.strokeStyle = selectionColor
+  ctx.lineWidth = Math.max(1.5, 2 * refScale)
+  ctx.strokeRect(x, y, w, h)
+  const handleSize = Math.max(8, 10 * refScale)
+  const points = [
+    [x, y],
+    [x + w / 2, y],
+    [x + w, y],
+    [x + w, y + h / 2],
+    [x + w, y + h],
+    [x + w / 2, y + h],
+    [x, y + h],
+    [x, y + h / 2]
+  ]
+  ctx.fillStyle = selectionColor
+  ctx.strokeStyle = handleOutline
+  ctx.lineWidth = Math.max(1, refScale)
+  for (const [hx, hy] of points) {
+    ctx.beginPath()
+    ctx.rect(hx - handleSize / 2, hy - handleSize / 2, handleSize, handleSize)
+    ctx.fill()
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+/** Canvas-pixel rect an overlay draws into (for preview hit-testing). A `ctx`
+ * is required to measure text overlays; media overlays ignore it. */
 export function overlayRect(
-  o: Pick<OverlayDraw, 'sourceWidth' | 'sourceHeight' | 'cx' | 'cy' | 'scale' | 'widthScale' | 'crop'>,
+  o: Pick<OverlayDraw, 'kind' | 'text' | 'sourceWidth' | 'sourceHeight' | 'cx' | 'cy' | 'scale' | 'widthScale' | 'crop'>,
   canvasWidth: number,
-  canvasHeight: number
+  canvasHeight: number,
+  ctx?: CanvasRenderingContext2D
 ): { x: number; y: number; w: number; h: number } {
+  if ((o.kind === 'text' || o.text) && ctx) {
+    const { x, y, w, h } = measureTextOverlay(ctx, o, canvasWidth, canvasHeight)
+    return { x, y, w, h }
+  }
   const crop = normalizedOverlayCrop(o.crop)
   const h = Math.max(16, o.scale * canvasHeight)
   const w =
-    h * ((o.sourceWidth * crop.width) / Math.max(1, o.sourceHeight * crop.height)) * (o.widthScale ?? 1)
+    h * (((o.sourceWidth ?? 1) * crop.width) / Math.max(1, (o.sourceHeight ?? 1) * crop.height)) * (o.widthScale ?? 1)
   return { x: o.cx * canvasWidth - w / 2, y: o.cy * canvasHeight - h / 2, w, h }
 }
 

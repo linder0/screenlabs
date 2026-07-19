@@ -73,7 +73,7 @@ export async function renderTimelineAudio(
   }
   for (const overlay of sequence.overlays) {
     const volume = overlay.doc.volume ?? 1
-    if (overlay.track.muted || !overlay.asset.hasAudio || volume <= 0.001) continue
+    if (!overlay.asset || overlay.track.muted || !overlay.asset.hasAudio || volume <= 0.001) continue
     const buffer = await decodeUrl(overlay.asset.url)
     if (!buffer) continue
     const offset = Math.min(overlay.doc.inSec, Math.max(0, buffer.duration - 0.01))

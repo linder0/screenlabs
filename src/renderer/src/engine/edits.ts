@@ -12,9 +12,32 @@ export const MIN_CLIP_LEN = 0.2
 
 /** The compatibility group a clip belongs to. Clips may only share a track
  * with clips of the same module type. */
-export type ModuleType = 'video' | 'image'
+export type ModuleType = 'video' | 'image' | 'text' | 'audio'
 
-export const moduleType = (kind: AssetKind): ModuleType => (kind === 'image' ? 'image' : 'video')
+export const moduleType = (kind: AssetKind): ModuleType =>
+  kind === 'image' ? 'image' : kind === 'audio' ? 'audio' : 'video'
+
+/** A clip is a text element (asset-less overlay) iff it carries text content. */
+export const isTextClip = (clip: ClipDoc): boolean => clip.text != null
+
+/** The compatibility group of a clip: text elements are their own module;
+ * media clips resolve via their asset kind (undefined = unknown asset). Used to
+ * keep different mediums (media / text / audio) on their own tracks. */
+export function clipModuleType(
+  clip: ClipDoc,
+  assetKind: (assetId: string) => AssetKind | undefined
+): ModuleType | undefined {
+  if (isTextClip(clip)) return 'text'
+  if (!clip.assetId) return undefined
+  const kind = assetKind(clip.assetId)
+  return kind ? moduleType(kind) : undefined
+}
+
+/** Whether a track holding clips of `existing` modules accepts `module`. Empty
+ * tracks (all-undefined) accept anything; otherwise the module must match. */
+export function trackAcceptsModule(existing: (ModuleType | undefined)[], module: ModuleType): boolean {
+  return existing.every((m) => m == null || m === module)
+}
 
 /** Whether a track holding `existing` clip kinds accepts a clip of `kind`.
  * Empty tracks accept anything; non-empty ones require a matching module type. */

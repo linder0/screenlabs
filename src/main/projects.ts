@@ -370,7 +370,7 @@ export async function openProject(folder: string): Promise<ProjectMeta | null> {
   if (missing.size > 0) {
     doc.assets = doc.assets.filter((a) => !missing.has(a.id))
     for (const track of doc.tracks!) {
-      track.clips = track.clips.filter((c) => !missing.has(c.assetId))
+      track.clips = track.clips.filter((c) => !(c.assetId != null && missing.has(c.assetId)))
     }
     doc.clips = mainTrack(doc).clips
   }
@@ -591,6 +591,32 @@ export async function importMediaFiles(folder: string, paths: string[]): Promise
     )
   }
   return out
+}
+
+/** Write a recorded audio blob (voiceover) into the project's managed media and
+ * return its loadable asset. Duration is probed by the renderer afterwards. */
+export async function saveAudioCapture(
+  folder: string,
+  data: ArrayBuffer,
+  name?: string
+): Promise<LoadedAsset> {
+  if (!isInside(projectsDir(), folder)) throw new Error('invalid project folder')
+  const assetsDir = join(folder, 'media', 'imported')
+  await mkdir(assetsDir, { recursive: true })
+  const id = newId('asset')
+  const dest = join(assetsDir, `${id}-voiceover.webm`)
+  await writeFile(dest, Buffer.from(data))
+  return assetFromMediaRef(folder, {
+    id,
+    kind: 'audio',
+    name: name?.trim() || 'Voiceover',
+    source: relative(folder, dest),
+    storage: 'managed',
+    width: 0,
+    height: 0,
+    durationSec: 0,
+    hasAudio: true
+  })
 }
 
 /** Import whatever media is on the clipboard: raw image data or copied files. */

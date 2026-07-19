@@ -129,6 +129,12 @@ export async function exportMp4({
     // Overlay-track clips active at t, seeked to their own source time.
     const overlayDraws: OverlayDraw[] = []
     for (const { overlay, sourceT } of sequence.overlaysAt(t)) {
+      if (overlay.text) {
+        // Text elements have no media; the compositor draws them directly.
+        overlayDraws.push({ kind: 'text', text: overlay.text, ...overlay.transform })
+        continue
+      }
+      if (!overlay.asset) continue
       try {
         const media = await loadMedia(overlay.asset.id, overlay.asset.url, overlay.asset.kind !== 'image')
         if (media.isVideo) {

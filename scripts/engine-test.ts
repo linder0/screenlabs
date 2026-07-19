@@ -19,6 +19,7 @@ import {
 import { collectClips, planDuplicate, planPaste } from '../src/renderer/src/engine/clipboard'
 import { canvasPointToVideo, computeCardLayout, videoPointToCanvas } from '../src/renderer/src/engine/layout'
 import { buildSequence } from '../src/renderer/src/engine/sequence'
+import { snapRect } from '../src/renderer/src/engine/snap'
 import { DEFAULT_STYLE, outputDimensions } from '../src/renderer/src/engine/types'
 import {
   decideActivation,
@@ -291,6 +292,32 @@ const hiddenOverlay = { ...overlayTrack, hidden: true }
 const seq3 = buildSequence([mainTrack(clips), hiddenOverlay], assets, new Map())
 check('hidden overlay tracks are skipped', seq3.overlaysAt(11).length === 0)
 
+// --- Text overlays (asset-less) ----------------------------------------------
+const textTrack: TrackDoc = {
+  id: 'track-text',
+  name: 'Overlay Text',
+  kind: 'overlay',
+  hidden: false,
+  muted: false,
+  locked: false,
+  clips: [
+    {
+      id: 'tx1',
+      inSec: 0,
+      outSec: 4,
+      volume: 1,
+      zooms: [],
+      offsetSec: 1,
+      transform: { cx: 0.5, cy: 0.5, scale: 0.2 },
+      text: { text: 'Hello', fontFamily: 'sans-serif', fontSizeRel: 0.08, color: '#ffffff', align: 'center' }
+    }
+  ]
+}
+const seqT = buildSequence([mainTrack(clips), textTrack], assets, new Map())
+const txHit = seqT.overlaysAt(2)
+check('text overlay is active without an asset', txHit.length === 1 && txHit[0].overlay.text?.text === 'Hello')
+check('text overlay carries no media asset', txHit[0]?.overlay.asset === undefined)
+
 // --- Edits --------------------------------------------------------------------
 const split = splitAt(clips, 3)
 check('splitAt produces three clips', split.length === 3, `len=${split.length}`)
@@ -351,6 +378,12 @@ const foreignPayload = {
   clips: [{ clip: clip('x', 'zzz', 0, 2), trackKind: 'main' as const, trackId: 't', globalStart: 0 }]
 }
 check('planPaste returns null for unknown-asset payloads', planPaste([mainTrack(clips)], foreignPayload, 0, cbEnv) === null)
+
+// Text elements copy/paste without any asset lookup (they carry their content).
+const textPayload = collectClips([textTrack], ['tx1'], () => 0)!
+check('collectClips captures a text element', textPayload.clips[0]?.clip.text?.text === 'Hello')
+const textPastePlan = planPaste([textTrack], textPayload, 8, cbEnv)
+check('planPaste places a pasted text element', textPastePlan != null && textPastePlan.selectedIds.length === 1)
 
 const dupPlan = planDuplicate([mainTrack(clips)], ['c1'], { newClipId: () => 'dup1' })
 check(
@@ -518,6 +551,24 @@ check(
   'notch visibility: recording beats backgrounded (never bleeds into capture)',
   notchVis({ isRecording: true, appActive: false }) === false
 )
+
+// --- Snapping ----------------------------------------------------------------
+const snapOpts = { grid: false, gridPx: 100, threshold: 8 }
+// Element center at (954, 546) is within 8px of the canvas center (960, 540).
+const centered = snapRect({ x: 854, y: 486, w: 200, h: 120 }, [], 1920, 1080, snapOpts)
+check('snap: center snaps to canvas center X', Math.abs(centered.x - 860) < 1e-6, `x=${centered.x}`)
+check('snap: center snaps to canvas center Y', Math.abs(centered.y - 480) < 1e-6, `y=${centered.y}`)
+check(
+  'snap: emits a guide at the canvas center',
+  centered.guides.some((g) => g.axis === 'x' && Math.abs(g.pos - 960) < 1e-6)
+)
+const far = snapRect({ x: 100, y: 100, w: 50, h: 50 }, [], 1920, 1080, snapOpts)
+check('snap: leaves far elements untouched', far.x === 100 && far.y === 100 && far.guides.length === 0)
+const gridSnap = snapRect({ x: 103, y: 100, w: 40, h: 40 }, [], 1920, 1080, { grid: true, gridPx: 100, threshold: 8 })
+check('snap: grid snaps the leading edge', Math.abs(gridSnap.x - 100) < 1e-6, `x=${gridSnap.x}`)
+// Element right edge (703) is within 8px of the peer's left edge (705).
+const peerSnap = snapRect({ x: 603, y: 300, w: 100, h: 100 }, [{ x: 705, y: 0, w: 100, h: 100 }], 1920, 1080, snapOpts)
+check('snap: aligns to a peer edge', Math.abs(peerSnap.x + 100 - 705) < 1e-6, `x=${peerSnap.x}`)
 
 if (failures > 0) {
   console.error(`\n${failures} failure(s)`)

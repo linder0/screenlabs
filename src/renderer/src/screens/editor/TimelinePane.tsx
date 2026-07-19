@@ -19,6 +19,12 @@ export interface TimelinePaneProps {
   canUndo: boolean
   onRedo: () => void
   canRedo: boolean
+  /** Open the recorder widget to append another screen clip. */
+  onRecordClip: () => void
+  voiceoverRecording: boolean
+  voiceoverElapsed: number
+  onStartVoiceover: () => void
+  onStopVoiceover: () => void
   timelineZoom: number
   onTimelineZoom: (zoom: number) => void
   // Timeline body.
@@ -62,6 +68,11 @@ export default function TimelinePane({
   canUndo,
   onRedo,
   canRedo,
+  onRecordClip,
+  voiceoverRecording,
+  voiceoverElapsed,
+  onStartVoiceover,
+  onStopVoiceover,
   timelineZoom,
   onTimelineZoom,
   duration,
@@ -117,6 +128,11 @@ export default function TimelinePane({
           canUndo={canUndo}
           onRedo={onRedo}
           canRedo={canRedo}
+          onRecordClip={onRecordClip}
+          voiceoverRecording={voiceoverRecording}
+          voiceoverElapsed={voiceoverElapsed}
+          onStartVoiceover={onStartVoiceover}
+          onStopVoiceover={onStopVoiceover}
           zoom={timelineZoom}
           minZoom={TIMELINE_ZOOM_MIN}
           maxZoom={TIMELINE_ZOOM_MAX}

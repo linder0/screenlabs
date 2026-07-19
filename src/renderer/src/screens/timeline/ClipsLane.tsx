@@ -1,6 +1,6 @@
 import { useRef, useState } from 'react'
 import type { AssetKind } from '@shared/types'
-import { MIN_CLIP_LEN } from '@/engine/edits'
+import { MIN_CLIP_LEN, moduleType, type ModuleType } from '@/engine/edits'
 import { formatTime } from '@/util/format'
 import { cn } from '@/ui'
 import { useFilmstrip } from './useFilmstrip'
@@ -20,6 +20,10 @@ export interface TimelineClip {
   height: number
   hasAudio: boolean
   assetDurationSec: number
+  /** Text element (asset-less): renders as a solid label block, no media. */
+  isText?: boolean
+  /** Accent color for text blocks (the text's own color). */
+  accentColor?: string
 }
 
 export const ASSET_DRAG_TYPE = 'application/x-ssd-asset'
@@ -33,7 +37,7 @@ export interface CrossTrackDrag {
   /** Track id whose lane sits under clientY, or null. */
   resolveTrackAt: (clientY: number) => string | null
   /** Whether a track accepts a clip of this module type. */
-  accepts: (trackId: string, kind: AssetKind) => boolean
+  accepts: (trackId: string, module: ModuleType) => boolean
   /** Highlight the pending drop target (or clear it). */
   setDropTarget: (id: string | null) => void
   /** Move a clip onto another track at a global time. */
@@ -184,7 +188,10 @@ function ClipBlock({
   // committing — which would reflow the filmstrip and cause a decode flicker.
   const [trim, setTrim] = useState<{ edge: 'in' | 'out'; effDt: number } | null>(null)
 
-  const isVideo = clip.kind !== 'image'
+  const isText = clip.isText === true
+  const isImage = !isText && clip.kind === 'image'
+  const isAudio = !isText && clip.kind === 'audio'
+  const isVideo = !isText && !isImage && !isAudio
   const baseWidth = Math.max(8, clip.durationSec * pxPerSec)
   const frameAspect = clip.width > 0 && clip.height > 0 ? clip.width / clip.height : 16 / 9
   const frameTileWidth = 48 * frameAspect
@@ -200,7 +207,10 @@ function ClipBlock({
     clip.inSec,
     clip.outSec
   )
-  const peaks = useWaveform(ready && appearance === 'full' && isVideo ? clip.url : '', clip.hasAudio)
+  // Voiceovers always render a waveform (it's their whole identity); video clips
+  // only do so in the tall "full" appearance where there's room beneath frames.
+  const showWave = isAudio || (isVideo && ready && appearance === 'full')
+  const peaks = useWaveform(showWave ? clip.url : '', clip.hasAudio)
 
   const beginMove = (e: React.PointerEvent): void => {
     if (e.button !== 0) return
@@ -220,8 +230,9 @@ function ClipBlock({
       }
       if (cross) {
         const target = cross.resolveTrackAt(ev.clientY)
+        const module: ModuleType = clip.isText ? 'text' : moduleType(clip.kind)
         reparentTo =
-          target && target !== cross.currentTrackId && cross.accepts(target, clip.kind) ? target : null
+          target && target !== cross.currentTrackId && cross.accepts(target, module) ? target : null
         cross.setDropTarget(reparentTo)
       }
     }
@@ -335,7 +346,7 @@ function ClipBlock({
           className="absolute top-0 bottom-0"
           style={{ left: `${innerLeft}px`, width: `${baseWidth}px` }}
         >
-          <div className="absolute inset-0 bg-black">
+          <div className={cn('absolute inset-0', isAudio ? 'bg-[#2f2a44]' : 'bg-black')}>
             {isVideo ? (
               <div
                 className="absolute inset-0 grid"
@@ -351,32 +362,66 @@ function ClipBlock({
                   />
                 ))}
               </div>
-            ) : (
+            ) : isText ? (
+              <div
+                className="absolute inset-0"
+                style={{ background: 'linear-gradient(180deg, rgba(255,255,255,0.10), rgba(255,255,255,0.02))' }}
+              >
+                <div
+                  className="absolute left-0 top-0 bottom-0 w-[3px]"
+                  style={{ background: clip.accentColor ?? '#ffffff' }}
+                />
+              </div>
+            ) : isImage ? (
               <div
                 className="absolute inset-0 bg-contain bg-center bg-repeat-x"
                 style={{ backgroundImage: `url(${clip.url})` }}
               />
-            )}
+            ) : null}
           </div>
           {waveSlice && (
             <svg
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-[14px] w-full"
+              className={cn(
+                'pointer-events-none absolute inset-x-0 w-full',
+                isAudio ? 'inset-y-0 h-full' : 'bottom-0 h-[14px]'
+              )}
               viewBox={`0 0 ${waveSlice.length - 1} 100`}
               preserveAspectRatio="none"
               aria-hidden
             >
-              <path className="[fill:rgba(255,255,255,0.4)]" d={buildWavePath(waveSlice)} />
+              <path
+                className={isAudio ? '[fill:rgba(190,175,255,0.65)]' : '[fill:rgba(255,255,255,0.4)]'}
+                d={buildWavePath(waveSlice)}
+              />
             </svg>
           )}
         </div>
       ) : (
-        <div
-          className={cn(
-            'absolute inset-0',
-            isVideo ? 'bg-white/15' : 'bg-panel-hover bg-contain bg-center bg-repeat-x'
+        <>
+          <div
+            className={cn(
+              'absolute inset-0',
+              isVideo
+                ? 'bg-white/15'
+                : isText
+                  ? 'bg-white/10'
+                  : isAudio
+                    ? 'bg-[#2f2a44]'
+                    : 'bg-panel-hover bg-contain bg-center bg-repeat-x'
+            )}
+            style={isVideo || isText || isAudio ? undefined : { backgroundImage: `url(${clip.url})` }}
+          />
+          {isAudio && waveSlice && (
+            <svg
+              className="pointer-events-none absolute inset-0 h-full w-full"
+              viewBox={`0 0 ${waveSlice.length - 1} 100`}
+              preserveAspectRatio="none"
+              aria-hidden
+            >
+              <path className="[fill:rgba(190,175,255,0.65)]" d={buildWavePath(waveSlice)} />
+            </svg>
           )}
-          style={isVideo ? undefined : { backgroundImage: `url(${clip.url})` }}
-        />
+        </>
       )}
       <span
         className={cn(

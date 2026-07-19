@@ -1,5 +1,5 @@
 import type { AssetKind, ClipDoc, TrackDoc } from '@shared/types'
-import { clipDuration, insertClipsAt, trackAcceptsKind } from './edits'
+import { clipDuration, clipModuleType, insertClipsAt, type ModuleType } from './edits'
 import { DEFAULT_OVERLAY_TRANSFORM } from './sequence'
 
 /**
@@ -78,7 +78,9 @@ export function planPaste(
   now: number,
   env: ClipboardEnv
 ): ClipPlan | null {
-  const entries = (payload.clips ?? []).filter((entry) => entry?.clip && env.kindOf(entry.clip.assetId))
+  const moduleOfClip = (clip: ClipDoc): ModuleType | undefined => clipModuleType(clip, env.kindOf)
+
+  const entries = (payload.clips ?? []).filter((entry) => entry?.clip && moduleOfClip(entry.clip))
   if (entries.length === 0) return null
 
   const anchor = Math.min(...entries.map((entry) => entry.globalStart))
@@ -111,19 +113,19 @@ export function planPaste(
       })
     )
   }
-  const acceptsOn = (track: TrackDoc, kind: AssetKind): boolean =>
+  const acceptsOn = (track: TrackDoc, mod: ModuleType): boolean =>
     track.kind === 'overlay' &&
     !track.locked &&
-    trackAcceptsKind(
-      track.clips.map((c) => env.kindOf(c.assetId)).filter((k): k is AssetKind => Boolean(k)),
-      kind
-    )
+    track.clips
+      .map(moduleOfClip)
+      .filter((m): m is ModuleType => Boolean(m))
+      .every((m) => m === mod)
 
   const placements: { trackId: string; clip: ClipDoc }[] = []
-  const newTrackSlots: { track: TrackDoc; spans: { start: number; end: number }[]; kinds: AssetKind[] }[] = []
+  const newTrackSlots: { track: TrackDoc; spans: { start: number; end: number }[]; mods: ModuleType[] }[] = []
   for (const entry of entries) {
     if (entry.trackKind !== 'overlay') continue
-    const kind = env.kindOf(entry.clip.assetId)!
+    const mod = moduleOfClip(entry.clip)!
     const id = env.newClipId()
     selectedIds.push(id)
     const start = Math.max(0, now + (entry.globalStart - anchor))
@@ -138,7 +140,7 @@ export function planPaste(
     const target = [
       ...tracks.filter((track) => track.id === entry.trackId),
       ...tracks.filter((track) => track.id !== entry.trackId)
-    ].find((track) => acceptsOn(track, kind) && !overlaps(occupied.get(track.id) ?? [], start, end))
+    ].find((track) => acceptsOn(track, mod) && !overlaps(occupied.get(track.id) ?? [], start, end))
     if (target) {
       placements.push({ trackId: target.id, clip })
       occupied.get(target.id)!.push({ start, end })
@@ -146,7 +148,7 @@ export function planPaste(
     }
     // No existing track has room: reuse a track created earlier in this paste
     // when possible, otherwise add another.
-    let slot = newTrackSlots.find((s) => trackAcceptsKind(s.kinds, kind) && !overlaps(s.spans, start, end))
+    let slot = newTrackSlots.find((s) => s.mods.every((m) => m === mod) && !overlaps(s.spans, start, end))
     if (!slot) {
       slot = {
         track: {
@@ -159,13 +161,13 @@ export function planPaste(
           clips: []
         },
         spans: [],
-        kinds: []
+        mods: []
       }
       newTrackSlots.push(slot)
     }
     slot.track = { ...slot.track, clips: [...slot.track.clips, clip] }
     slot.spans.push({ start, end })
-    slot.kinds.push(kind)
+    slot.mods.push(mod)
   }
   const newTracks = newTrackSlots.map((s) => s.track)
 

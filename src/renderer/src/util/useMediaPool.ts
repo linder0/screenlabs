@@ -11,6 +11,8 @@ export interface PooledAsset {
   /** Primary frame source: a video element or an image element. */
   video?: HTMLVideoElement
   image?: HTMLImageElement
+  /** Primary audio source for audio-only assets (voiceovers). */
+  audio?: HTMLAudioElement
   /** Companion microphone audio (recordings with mic.webm). */
   mic?: HTMLAudioElement
   /** Companion webcam video (recordings with camera.webm). */
@@ -102,6 +104,28 @@ export function useMediaPool(assets: LoadedAsset[], onFrameDirty: () => void): M
           setError(`Could not load ${asset.name}.`)
         }
         pooled.image = img
+        continue
+      }
+
+      if (asset.kind === 'audio') {
+        const audio = new Audio()
+        let audioAttempts = 0
+        audio.preload = 'auto'
+        audio.onloadeddata = markReady
+        audio.onerror = () => {
+          if (audioAttempts < MAX_RETRIES) {
+            audioAttempts += 1
+            setTimeout(() => {
+              audio.src = ''
+              audio.src = asset.url
+              audio.load()
+            }, 300 * audioAttempts)
+            return
+          }
+          setError(`Could not load ${asset.name}.`)
+        }
+        audio.src = asset.url
+        pooled.audio = audio
         continue
       }
 
@@ -208,7 +232,7 @@ export function useMediaPool(assets: LoadedAsset[], onFrameDirty: () => void): M
 function disposePooled(pooled: PooledAsset): void {
   pooled.cancelLoad?.()
   pooled.cancelLoad = undefined
-  for (const el of [pooled.video, pooled.mic, pooled.camera]) {
+  for (const el of [pooled.video, pooled.audio, pooled.mic, pooled.camera]) {
     if (!el) continue
     el.onerror = null
     el.pause()

@@ -1,6 +1,7 @@
-import { useEffect, useState, type MutableRefObject, type RefObject } from 'react'
-import type { LoadedAsset } from '@shared/types'
+import { useEffect, useLayoutEffect, useState, type MutableRefObject, type RefObject } from 'react'
+import type { LoadedAsset, TextContent } from '@shared/types'
 import type { AspectId } from '@/engine/types'
+import { measureTextOverlay, DEFAULT_TEXT_FONT } from '@/engine/compositor'
 import { formatTime } from '@/util/format'
 import { FitIcon, MinusIcon, PlusIcon } from '@/components/icons'
 import { Button, Spinner } from '@/ui'
@@ -25,6 +26,10 @@ export interface PreviewPaneProps {
   cropApplied: boolean
   onToggleCrop: () => void
   onResetCrop: () => void
+  onAddText: () => void
+  onAddImage: () => void
+  gridEnabled: boolean
+  onToggleGrid: () => void
   previewHostRef: RefObject<HTMLDivElement | null>
   canvasRef: RefObject<HTMLCanvasElement | null>
   previewFullscreen: boolean
@@ -50,6 +55,10 @@ export interface PreviewPaneProps {
   playing: boolean
   time: number
   durationSec: number
+  /** When set, the currently inline-edited text element. */
+  textEdit: { clipId: string; text: TextContent; cx: number; cy: number } | null
+  onTextInput: (value: string) => void
+  onTextEditCommit: () => void
 }
 
 /**
@@ -68,6 +77,10 @@ export default function PreviewPane({
   cropApplied,
   onToggleCrop,
   onResetCrop,
+  onAddText,
+  onAddImage,
+  gridEnabled,
+  onToggleGrid,
   previewHostRef,
   canvasRef,
   previewFullscreen,
@@ -92,7 +105,10 @@ export default function PreviewPane({
   togglePlay,
   playing,
   time,
-  durationSec
+  durationSec,
+  textEdit,
+  onTextInput,
+  onTextEditCommit
 }: PreviewPaneProps): React.JSX.Element {
   const [previewBounds, setPreviewBounds] = useState({ width: 0, height: 0 })
   // Preview zoom: null means auto-fit; a number is a manual scale (output px ->
@@ -144,6 +160,53 @@ export default function PreviewPane({
     dirtyRef.current = true
   }, [canvasW, canvasH, previewFullscreen, dirtyRef])
 
+  // Position and style for the inline text-edit textarea, computed from the
+  // measured text box mapped through the canvas's on-screen scale. Recomputed
+  // whenever the content, font, or canvas geometry changes.
+  const [editBox, setEditBox] = useState<{
+    left: number
+    top: number
+    width: number
+    height: number
+    fontPx: number
+    align: CanvasTextAlign
+    color: string
+    fontFamily: string
+    bold: boolean
+    italic: boolean
+  } | null>(null)
+
+  useLayoutEffect(() => {
+    if (!textEdit) {
+      setEditBox(null)
+      return
+    }
+    const canvas = canvasRef.current
+    const ctx = canvas?.getContext('2d')
+    if (!canvas || !ctx) return
+    const box = measureTextOverlay(
+      ctx,
+      { text: textEdit.text, cx: textEdit.cx, cy: textEdit.cy },
+      canvas.width,
+      canvas.height
+    )
+    const rect = canvas.getBoundingClientRect()
+    const sx = rect.width / Math.max(1, canvas.width)
+    const sy = rect.height / Math.max(1, canvas.height)
+    setEditBox({
+      left: rect.left + box.x * sx,
+      top: rect.top + box.y * sy,
+      width: box.w * sx,
+      height: box.h * sy,
+      fontPx: box.fontPx * sy,
+      align: (textEdit.text.align ?? 'center') as CanvasTextAlign,
+      color: textEdit.text.color || '#ffffff',
+      fontFamily: textEdit.text.fontFamily || DEFAULT_TEXT_FONT,
+      bold: textEdit.text.bold ?? false,
+      italic: textEdit.text.italic ?? false
+    })
+  }, [textEdit, canvasRef, canvasW, canvasH, displayScale, previewFullscreen])
+
   const zoomPreview = (direction: 1 | -1): void => {
     setPreviewZoom((current) => {
       const base = current ?? fitScale
@@ -165,6 +228,10 @@ export default function PreviewPane({
         cropApplied={cropApplied}
         onToggleCrop={onToggleCrop}
         onResetCrop={onResetCrop}
+        onAddText={onAddText}
+        onAddImage={onAddImage}
+        gridEnabled={gridEnabled}
+        onToggleGrid={onToggleGrid}
       />
       <div
         ref={previewHostRef}
@@ -194,6 +261,35 @@ export default function PreviewPane({
             onDoubleClick={onCanvasDoubleClick}
           />
         </div>
+        {textEdit && editBox && (
+          <textarea
+            autoFocus
+            value={textEdit.text.text}
+            onChange={(e) => onTextInput(e.target.value)}
+            onFocus={(e) => e.currentTarget.select()}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' || (e.key === 'Enter' && !e.shiftKey)) {
+                e.preventDefault()
+                onTextEditCommit()
+              }
+              e.stopPropagation()
+            }}
+            onBlur={onTextEditCommit}
+            className="fixed z-[80] resize-none overflow-hidden rounded-[4px] border border-white/60 bg-black/35 p-0 leading-[1.25] outline-none"
+            style={{
+              left: `${editBox.left}px`,
+              top: `${editBox.top}px`,
+              width: `${editBox.width}px`,
+              height: `${editBox.height}px`,
+              fontSize: `${editBox.fontPx}px`,
+              fontFamily: editBox.fontFamily,
+              fontWeight: editBox.bold ? 700 : 400,
+              fontStyle: editBox.italic ? 'italic' : 'normal',
+              textAlign: editBox.align,
+              color: editBox.color
+            }}
+          />
+        )}
         {previewMode === 'file' && focusedAsset && <FilePreview asset={focusedAsset} />}
         {previewMode === 'project' && selectedZoomId && mediaReady && (
           <div className="pointer-events-none absolute bottom-3 left-1/2 z-[4] -translate-x-1/2 rounded-full border border-border bg-black/70 px-3 py-[5px] text-[11px] text-white">

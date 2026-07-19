@@ -1,11 +1,12 @@
 import type { RefObject, MutableRefObject } from 'react'
-import type { ClipDoc, SourceCrop } from '@shared/types'
+import type { ClipDoc, OverlayTransform, SourceCrop } from '@shared/types'
 import { overlayRect } from '@/engine/compositor'
 import { isFullSourceCrop, normalizeSourceCrop } from '@/engine/crop'
 import { canvasPointToVideo, computeCardLayout } from '@/engine/layout'
-import { DEFAULT_OVERLAY_TRANSFORM, type Sequence } from '@/engine/sequence'
+import { DEFAULT_OVERLAY_TRANSFORM, type OverlayRuntime, type Sequence } from '@/engine/sequence'
 import type { StyleSettings, ZoomRegion } from '@/engine/types'
 import { containsPoint, cropRectFromLayout, cursorForEdges, edgeHits, toCanvasPoint } from '@/engine/hitTest'
+import { gridCellPx, snapRect, type SnapGuide } from '@/engine/snap'
 import { clamp } from './model'
 
 export interface CanvasInteractionDeps {
@@ -29,6 +30,12 @@ export interface CanvasInteractionDeps {
   setPreviewCursor: (updater: string | ((current: string) => string)) => void
   patchClipAnywhere: (clipId: string, fn: (c: ClipDoc) => ClipDoc) => void
   updateZoom: (g: string, patch: Partial<ZoomRegion>) => void
+  /** Enter inline text editing for a text overlay (double-click). */
+  onEditTextClip?: (clipId: string) => void
+  /** Whether the snapping grid is enabled (grid lines also become snap targets). */
+  gridEnabledRef?: RefObject<boolean>
+  /** Output sink for the active alignment guides during a drag (editor draws them). */
+  snapGuidesRef?: MutableRefObject<SnapGuide[]>
 }
 
 export interface CanvasInteractions {
@@ -64,8 +71,31 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     setSelectedZoomId,
     setPreviewCursor,
     patchClipAnywhere,
-    updateZoom
+    updateZoom,
+    onEditTextClip,
+    gridEnabledRef,
+    snapGuidesRef
   } = deps
+
+  // Canvas-pixel rect an overlay occupies, text-aware (text needs a 2D context
+  // to measure). Shared by drag hit-testing and hover cursors so the box always
+  // matches what the compositor paints.
+  const rectForOverlay = (
+    overlay: OverlayRuntime,
+    canvas: HTMLCanvasElement
+  ): { x: number; y: number; w: number; h: number } =>
+    overlayRect(
+      overlay.text
+        ? { kind: 'text', text: overlay.text, ...overlay.transform }
+        : {
+            ...overlay.transform,
+            sourceWidth: overlay.asset?.width ?? 1,
+            sourceHeight: overlay.asset?.height ?? 1
+          },
+      canvas.width,
+      canvas.height,
+      canvas.getContext('2d') ?? undefined
+    )
 
   // Main-screen crop editing always shows the full source and manipulates a
   // normalized selection rectangle, so previously cropped pixels remain easy
@@ -155,12 +185,8 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const { x: px, y: py } = toCanvasPoint(canvas, rect, e.clientX, e.clientY)
     const active = sequenceRef.current.overlaysAt(timeRef.current).map((hit) => hit.overlay)
     const handleRadius = 10 * (canvas.width / Math.max(1, rect.width))
-    const rectFor = (overlay: (typeof active)[number]) =>
-      overlayRect(
-        { ...overlay.transform, sourceWidth: overlay.asset.width, sourceHeight: overlay.asset.height },
-        canvas.width,
-        canvas.height
-      )
+    const rectFor = (overlay: OverlayRuntime): { x: number; y: number; w: number; h: number } =>
+      rectForOverlay(overlay, canvas)
     const contains = (r: { x: number; y: number; w: number; h: number }, pad = 0): boolean =>
       containsPoint(r, px, py, pad)
 
@@ -184,7 +210,8 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const r = rectFor(overlay)
     e.preventDefault()
     const clipId = overlay.doc.id
-    const cropEditing = cropModeClipIdRef.current === clipId && overlay.asset.kind === 'image'
+    const isText = overlay.text != null
+    const cropEditing = cropModeClipIdRef.current === clipId && overlay.asset?.kind === 'image'
     const { left: nearLeft, right: nearRight, top: nearTop, bottom: nearBottom } = edgeHits(r, px, py, handleRadius)
     const cornerX = nearLeft ? -1 : nearRight ? 1 : 0
     const cornerY = nearTop ? -1 : nearBottom ? 1 : 0
@@ -194,13 +221,32 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
 
     const startTransform = overlay.transform
     const startCrop = startTransform.crop ?? { x: 0, y: 0, width: 1, height: 1 }
+    // Text resize scales the font about the element center.
+    const startFontRel = overlay.text?.fontSizeRel ?? 0.06
+    const centerX = r.x + r.w / 2
+    const centerY = r.y + r.h / 2
+    const halfW = Math.max(1, r.w / 2)
+    const halfH = Math.max(1, r.h / 2)
     const point = (ev: PointerEvent): { x: number; y: number } => {
       const { x, y } = toCanvasPoint(canvas, rect, ev.clientX, ev.clientY)
       return { x, y }
     }
     const onMove = (ev: PointerEvent): void => {
       const p = point(ev)
-      if (cropping) {
+      if (isText && resizing) {
+        const dxp = Math.abs(p.x - centerX)
+        const dyp = Math.abs(p.y - centerY)
+        const factor =
+          cornerX !== 0 && cornerY !== 0
+            ? Math.max(dxp / halfW, dyp / halfH)
+            : cornerX !== 0
+              ? dxp / halfW
+              : dyp / halfH
+        const nextFontRel = clamp(startFontRel * factor, 0.01, 2)
+        patchClipAnywhere(clipId, (c) =>
+          c.text ? { ...c, text: { ...c.text, fontSizeRel: nextFontRel } } : c
+        )
+      } else if (cropping) {
         const minSize = 20 * (canvas.width / Math.max(1, rect.width))
         const left = nearLeft ? clamp(p.x, r.x, r.x + r.w - minSize) : r.x
         const right = nearRight ? clamp(p.x, r.x + minSize, r.x + r.w) : r.x + r.w
@@ -266,12 +312,25 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
       } else {
         const dx = (p.x - px) / canvas.width
         const dy = (p.y - py) / canvas.height
+        // Proposed rect at the dragged position (size unchanged during a move).
+        const propCx = clamp(startTransform.cx + dx, 0, 1) * canvas.width
+        const propCy = clamp(startTransform.cy + dy, 0, 1) * canvas.height
+        const moveRect = { x: propCx - r.w / 2, y: propCy - r.h / 2, w: r.w, h: r.h }
+        const peers = active
+          .filter((o) => o.doc.id !== clipId)
+          .map((o) => rectForOverlay(o, canvas))
+        const snapped = snapRect(moveRect, peers, canvas.width, canvas.height, {
+          grid: gridEnabledRef?.current ?? false,
+          gridPx: gridCellPx(canvas.width),
+          threshold: 8 * (canvas.width / Math.max(1, rect.width))
+        })
+        if (snapGuidesRef) snapGuidesRef.current = snapped.guides
         patchClipAnywhere(clipId, (c) => ({
           ...c,
           transform: {
             ...(c.transform ?? DEFAULT_OVERLAY_TRANSFORM),
-            cx: clamp(startTransform.cx + dx, 0, 1),
-            cy: clamp(startTransform.cy + dy, 0, 1)
+            cx: clamp((snapped.x + r.w / 2) / canvas.width, 0, 1),
+            cy: clamp((snapped.y + r.h / 2) / canvas.height, 0, 1)
           }
         }))
       }
@@ -280,6 +339,8 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const onUp = (): void => {
       window.removeEventListener('pointermove', onMove)
       window.removeEventListener('pointerup', onUp)
+      if (snapGuidesRef) snapGuidesRef.current = []
+      dirtyRef.current = true
     }
     window.addEventListener('pointermove', onMove)
     window.addEventListener('pointerup', onUp)
@@ -293,15 +354,17 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const { x: px, y: py } = toCanvasPoint(canvas, rect, e.clientX, e.clientY)
     const hit = [...sequenceRef.current.overlaysAt(timeRef.current)]
       .reverse()
-      .find(({ overlay }) => {
-        const r = overlayRect(
-          { ...overlay.transform, sourceWidth: overlay.asset.width, sourceHeight: overlay.asset.height },
-          canvas.width,
-          canvas.height
-        )
-        return containsPoint(r, px, py)
-      })
-    if (!hit || hit.overlay.asset.kind !== 'image') return
+      .find(({ overlay }) => containsPoint(rectForOverlay(overlay, canvas), px, py))
+    if (!hit) return
+    // Text: double-click edits the copy. Images: double-click toggles crop.
+    if (hit.overlay.text != null) {
+      e.preventDefault()
+      setSelectedClipId(hit.overlay.doc.id)
+      setSelectedZoomId(null)
+      onEditTextClip?.(hit.overlay.doc.id)
+      return
+    }
+    if (hit.overlay.asset?.kind !== 'image') return
     e.preventDefault()
     setSelectedClipId(hit.overlay.doc.id)
     setSelectedZoomId(null)
@@ -346,23 +409,14 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const selected = active.find((overlay) => overlay.doc.id === selectedClipIdRef.current)
     let next = 'default'
     if (selected) {
-      const r = overlayRect(
-        { ...selected.transform, sourceWidth: selected.asset.width, sourceHeight: selected.asset.height },
-        canvas.width,
-        canvas.height
-      )
+      const r = rectForOverlay(selected, canvas)
       const radius = 10 * (canvas.width / Math.max(1, bounds.width))
       next = cursorForEdges(edgeHits(r, px, py, radius), containsPoint(r, px, py))
     }
     if (next === 'default') {
-      const overUnselected = [...active].reverse().some((overlay) => {
-        const r = overlayRect(
-          { ...overlay.transform, sourceWidth: overlay.asset.width, sourceHeight: overlay.asset.height },
-          canvas.width,
-          canvas.height
-        )
-        return containsPoint(r, px, py)
-      })
+      const overUnselected = [...active].reverse().some((overlay) =>
+        containsPoint(rectForOverlay(overlay, canvas), px, py)
+      )
       if (overUnselected) next = 'pointer'
     }
     setPreviewCursor((current) => (current === next ? current : next))

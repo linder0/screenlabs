@@ -13,13 +13,16 @@ import { segmentsToRegions } from '@/engine/camera'
 import { isFullSourceCrop } from '@/engine/crop'
 import {
   clipDuration,
+  clipModuleType,
   clipOffsets,
   cutRange,
   moveClipOnTrack,
   splitTrackAt,
   trimClipOnTrack,
-  trackAcceptsKind
+  trackAcceptsModule,
+  type ModuleType
 } from '@/engine/edits'
+import { DEFAULT_TEXT_FONT } from '@/engine/compositor'
 import { exportMp4 } from '@/engine/exporter'
 import {
   analyzeAsset,
@@ -29,6 +32,7 @@ import {
   type Sequence
 } from '@/engine/sequence'
 import { outputDimensions, styleFromDoc, type StyleSettings } from '@/engine/types'
+import type { SnapGuide } from '@/engine/snap'
 import { pathsFromFileList } from '@/util/files'
 import { useAi, type AiOp } from '@/util/useAi'
 import { useHistory } from '@/util/useHistory'
@@ -53,8 +57,10 @@ import {
   type EditorDoc,
   type ExportState
 } from './editor/model'
+import { probeAsset } from './editor/probeAsset'
 import { useCanvasInteractions } from './editor/useCanvasInteractions'
 import { useClipClipboard } from './editor/useClipClipboard'
+import { useVoiceover, type VoiceoverCapture } from './editor/useVoiceover'
 import { useEditorHotkeys } from './editor/useEditorHotkeys'
 import { usePanelLayout } from './editor/usePanelLayout'
 import { usePlaybackEngine } from './editor/usePlaybackEngine'
@@ -93,6 +99,13 @@ export default function EditScreen({
   const [cropModeClipId, setCropModeClipId] = useState<string | null>(null)
   const cropModeClipIdRef = useRef<string | null>(null)
   cropModeClipIdRef.current = cropModeClipId
+  // The text element currently being inline-edited on the preview canvas.
+  const [editingTextId, setEditingTextId] = useState<string | null>(null)
+  // Preview alignment grid (also feeds snapping) + active snap guides for drawing.
+  const [gridEnabled, setGridEnabled] = useState(false)
+  const gridEnabledRef = useRef(false)
+  gridEnabledRef.current = gridEnabled
+  const snapGuidesRef = useRef<SnapGuide[]>([])
   const [screenCropMode, setScreenCropMode] = useState(false)
   const screenCropModeRef = useRef(false)
   screenCropModeRef.current = screenCropMode
@@ -144,7 +157,7 @@ export default function EditScreen({
         ...track,
         clips: track.clips.map((c) => {
           if (c.seeded) return c
-          const asset = byId.get(c.assetId)
+          const asset = c.assetId ? byId.get(c.assetId) : undefined
           const analysis = asset ? analyzeAsset(asset) : null
           const zooms = analysis ? segmentsToRegions(analysis.segments, style.zoomIntensity) : c.zooms
           return { ...c, zooms, seeded: true }
@@ -196,6 +209,8 @@ export default function EditScreen({
   }, [assets])
 
   const assetsById = useMemo(() => new Map(assets.map((a) => [a.id, a] as const)), [assets])
+  /** Asset-kind resolver shared by all module-compatibility checks. */
+  const kindOf = useCallback((id: string): AssetKind | undefined => assetsById.get(id)?.kind, [assetsById])
   const sequence = useMemo(() => buildSequence(tracks, assetsById, analyses), [tracks, assetsById, analyses])
   const sequenceRef = useRef<Sequence>(sequence)
   sequenceRef.current = sequence
@@ -203,7 +218,7 @@ export default function EditScreen({
   const pool = useMediaPool(assets, () => {
     dirtyRef.current = true
   })
-  const mediaReady = allClips(tracks).every((c) => pool.readyIds.has(c.assetId))
+  const mediaReady = allClips(tracks).every((c) => c.assetId == null || pool.readyIds.has(c.assetId))
 
   // Autosave the project document (debounced).
   useEffect(() => {
@@ -268,7 +283,9 @@ export default function EditScreen({
     selectedClipIdsRef,
     cropModeClipIdRef,
     screenCropModeRef,
-    screenCropDraftRef
+    screenCropDraftRef,
+    gridEnabledRef,
+    snapGuidesRef
   })
 
   // --- Zoom editing (global time <-> per-clip source time) --------------------
@@ -315,6 +332,96 @@ export default function EditScreen({
     [assetsById, makeClip, updateClips]
   )
 
+  // Place an audio-only asset (voiceover) on a dedicated overlay track at a
+  // global time — reusing an existing audio track when one exists so takes stack
+  // on the same lane instead of spawning a track each time.
+  const addAudioClip = useCallback(
+    (asset: LoadedAsset, atSec: number): void => {
+      const clip: ClipDoc = {
+        id: newClipId(),
+        assetId: asset.id,
+        inSec: 0,
+        outSec: asset.durationSec > 0 ? asset.durationSec : 1,
+        volume: 1,
+        zooms: [],
+        offsetSec: Math.max(0, atSec)
+      }
+      updateTracks((ts) => {
+        // Reuse an existing audio-only overlay track (the shared one-medium-per-
+        // track rule); voiceover takes then stack on the same lane.
+        const audioTrack = ts.find(
+          (t) =>
+            t.kind === 'overlay' &&
+            !t.locked &&
+            t.clips.length > 0 &&
+            trackAcceptsModule(
+              t.clips.map((c) => clipModuleType(c, kindOf)),
+              'audio'
+            )
+        )
+        if (audioTrack) {
+          return ts.map((t) => (t.id === audioTrack.id ? { ...t, clips: [...t.clips, clip] } : t))
+        }
+        const n = ts.filter((t) => t.kind === 'overlay').length
+        const track: TrackDoc = {
+          id: newTrackId(),
+          name: n === 0 ? 'Voiceover' : `Voiceover ${n + 1}`,
+          kind: 'overlay',
+          hidden: false,
+          muted: false,
+          locked: false,
+          clips: [clip]
+        }
+        return [...ts, track]
+      })
+      setSelectedClipId(clip.id)
+    },
+    [updateTracks, kindOf]
+  )
+
+  /** Add a media asset to the timeline: audio lands on its own track; everything
+   * else appends to the main track. Used by the media panel's "+" action. */
+  const addAssetToTimeline = useCallback(
+    (assetId: string): void => {
+      const asset = assetsById.get(assetId)
+      if (!asset) return
+      if (asset.kind === 'audio') addAudioClip(asset, timeRef.current)
+      else insertAssetClip(assetId)
+    },
+    [assetsById, addAudioClip, insertAssetClip, timeRef]
+  )
+
+  const handleVoiceoverCapture = useCallback(
+    async (capture: VoiceoverCapture): Promise<void> => {
+      const saved = await window.projects.saveAudioCapture(project.folder, capture.buffer)
+      if (!saved) {
+        alert('Could not save the voiceover.')
+        return
+      }
+      let asset = saved
+      try {
+        asset = await probeAsset(saved)
+      } catch {
+        // Metadata probe failed; fall back to the recorded wall-clock length.
+      }
+      if (!(asset.durationSec > 0)) asset = { ...asset, durationSec: Math.max(0.2, capture.durationSec) }
+      setAssets((prev) => (prev.some((a) => a.id === asset.id) ? prev : [...prev, asset]))
+      addAudioClip(asset, capture.startAtSec)
+    },
+    [project.folder, addAudioClip]
+  )
+
+  const voiceover = useVoiceover(handleVoiceoverCapture)
+
+  const startVoiceover = useCallback((): void => {
+    setPlayingBoth(false)
+    void voiceover.start(timeRef.current)
+  }, [voiceover, setPlayingBoth, timeRef])
+
+  useEffect(() => {
+    if (voiceover.error) alert(voiceover.error)
+  }, [voiceover.error])
+
   const moveClipWithinTrack = useCallback(
     (trackId: string, clipId: string, offsetSec: number): void => {
       updateTracks((ts) => ts.map((track) => (track.id === trackId ? moveClipOnTrack(track, clipId, offsetSec) : track)))
@@ -329,7 +436,8 @@ export default function EditScreen({
           if (track.id !== trackId) return track
           const clip = track.clips.find((item) => item.id === clipId)
           if (!clip) return track
-          return trimClipOnTrack(track, clipId, edge, value, assetsById.get(clip.assetId)?.durationSec ?? 0)
+          const assetDur = clip.assetId ? (assetsById.get(clip.assetId)?.durationSec ?? 0) : 0
+          return trimClipOnTrack(track, clipId, edge, value, assetDur)
         })
       )
     },
@@ -396,6 +504,98 @@ export default function EditScreen({
     [updateTracks]
   )
 
+  // Append an overlay clip to a track that already holds its module (media /
+  // text / audio), creating a dedicated track when none is compatible. This
+  // keeps different mediums on their own tracks.
+  const addOverlayClip = useCallback(
+    (clip: ClipDoc, preferTrackId?: string): void => {
+      const mod = clipModuleType(clip, kindOf)
+      const moduleOk = (t: TrackDoc): boolean =>
+        mod ? trackAcceptsModule(t.clips.map((c) => clipModuleType(c, kindOf)), mod) : true
+      updateTracks((ts) => {
+        const overlays = ts.filter((t) => t.kind === 'overlay')
+        const preferred = preferTrackId
+          ? overlays.find((t) => t.id === preferTrackId && !t.locked && moduleOk(t))
+          : undefined
+        const compatible = preferred ?? (mod ? overlays.find((t) => !t.locked && moduleOk(t)) : overlays[overlays.length - 1])
+        if (compatible) {
+          return ts.map((t) => (t.id === compatible.id ? { ...t, clips: [...t.clips, clip] } : t))
+        }
+        const label: Record<ModuleType, string> = { text: 'Text', audio: 'Audio', image: 'Overlay', video: 'Overlay' }
+        const name = `${mod ? label[mod] : 'Overlay'} ${overlays.length + 1}`
+        return [
+          ...ts,
+          { id: newTrackId(), name, kind: 'overlay', hidden: false, muted: false, locked: false, clips: [clip] }
+        ]
+      })
+    },
+    [updateTracks, kindOf]
+  )
+
+  // Insert a new text element centered on the scene at the playhead, select it,
+  // open the Element inspector, and immediately enter inline editing.
+  const addTextOverlay = useCallback((): void => {
+    const id = newClipId()
+    const clip: ClipDoc = {
+      id,
+      inSec: 0,
+      outSec: IMAGE_CLIP_SEC,
+      volume: 1,
+      zooms: [],
+      offsetSec: Math.max(0, timeRef.current),
+      transform: { ...DEFAULT_OVERLAY_TRANSFORM },
+      text: {
+        text: 'Text',
+        fontFamily: DEFAULT_TEXT_FONT,
+        fontSizeRel: 0.08,
+        color: '#ffffff',
+        align: 'center'
+      }
+    }
+    addOverlayClip(clip)
+    setSelectedClipId(id)
+    setSelectedZoomId(null)
+    setInspectorTab('element')
+    setEditingTextId(id)
+    dirtyRef.current = true
+  }, [addOverlayClip, setSelectedClipId, setSelectedZoomId, timeRef])
+
+  // Place a media asset as an overlay element at the playhead.
+  const overlayAssetAtPlayhead = useCallback(
+    (asset: LoadedAsset): void => {
+      const base = makeClip(asset)
+      const clip: ClipDoc = {
+        ...base,
+        zooms: [],
+        offsetSec: Math.max(0, timeRef.current),
+        transform: { ...DEFAULT_OVERLAY_TRANSFORM }
+      }
+      addOverlayClip(clip)
+      setSelectedClipId(clip.id)
+      setSelectedZoomId(null)
+      setInspectorTab('element')
+      dirtyRef.current = true
+    },
+    [addOverlayClip, makeClip, setSelectedClipId, setSelectedZoomId, timeRef]
+  )
+
+  const imageInputRef = useRef<HTMLInputElement>(null)
+
+  // "Add image": overlay the focused image/video if one is selected, otherwise
+  // fall back to the first suitable asset, otherwise open a file picker.
+  const addImageOverlay = useCallback((): void => {
+    const focused = focusedAssetId ? assets.find((a) => a.id === focusedAssetId) : undefined
+    const pick =
+      focused && (focused.kind === 'image' || focused.kind === 'video')
+        ? focused
+        : assets.find((a) => a.kind === 'image') ?? assets.find((a) => a.kind === 'video')
+    if (pick) {
+      overlayAssetAtPlayhead(pick)
+      return
+    }
+    imageInputRef.current?.click()
+  }, [assets, focusedAssetId, overlayAssetAtPlayhead])
+
   const reorderOverlayTrack = useCallback(
     (trackId: string, targetTrackId: string, position: 'before' | 'after'): void => {
       updateTracks((ts) => {
@@ -425,12 +625,13 @@ export default function EditScreen({
         const target = ts.find((t) => t.id === targetTrackId)
         if (!src || !target || src.id === targetTrackId) return ts
         const clip = src.clips.find((c) => c.id === clipId)!
-        const kind = assetsById.get(clip.assetId)?.kind
-        if (!kind) return ts
-        const targetKinds = target.clips
-          .map((c) => assetsById.get(c.assetId)?.kind)
-          .filter((k): k is AssetKind => Boolean(k))
-        if (!trackAcceptsKind(targetKinds, kind)) return ts
+        // Keep mediums on their own tracks: a clip may only join a track whose
+        // clips share its module (media / text / audio). Text and audio never
+        // belong on the main ripple track.
+        const mod = clipModuleType(clip, kindOf)
+        if (!mod) return ts
+        if (target.kind === 'main' && (mod === 'text' || mod === 'audio')) return ts
+        if (!trackAcceptsModule(target.clips.map((c) => clipModuleType(c, kindOf)), mod)) return ts
 
         let moved: ClipDoc
         if (target.kind === 'overlay') {
@@ -463,7 +664,7 @@ export default function EditScreen({
       })
       setSelectedClipId(clipId)
     },
-    [updateTracks, assetsById]
+    [updateTracks, kindOf]
   )
 
   // --- Track-aware clip editing ---------------------------------------------------
@@ -472,19 +673,29 @@ export default function EditScreen({
     (trackId: string, assetId: string, atSec: number): void => {
       const asset = assetsById.get(assetId)
       if (!asset) return
+      // Audio-only assets never belong on a ripple/video lane — always route them
+      // to their dedicated audio track at the drop time.
+      if (asset.kind === 'audio') {
+        addAudioClip(asset, atSec)
+        return
+      }
       const base = makeClip(asset)
+      const target = tracks.find((t) => t.id === trackId)
+      if (target?.kind === 'overlay') {
+        // Route media to a module-compatible overlay track (never mix mediums).
+        const clip: ClipDoc = {
+          ...base,
+          zooms: [],
+          offsetSec: Math.max(0, atSec),
+          transform: { ...DEFAULT_OVERLAY_TRANSFORM }
+        }
+        addOverlayClip(clip, trackId)
+        setSelectedClipId(clip.id)
+        return
+      }
       updateTracks((ts) =>
         ts.map((track) => {
-          if (track.id !== trackId || track.locked) return track
-          if (track.kind === 'overlay') {
-            const clip: ClipDoc = {
-              ...base,
-              zooms: [],
-              offsetSec: Math.max(0, atSec),
-              transform: { ...DEFAULT_OVERLAY_TRANSFORM }
-            }
-            return { ...track, clips: [...track.clips, clip] }
-          }
+          if (track.id !== trackId || track.locked || track.kind !== 'main') return track
           const offsets = clipOffsets(track.clips)
           let index = track.clips.length
           for (let i = 0; i < track.clips.length; i++) {
@@ -500,7 +711,7 @@ export default function EditScreen({
       )
       setSelectedClipId(base.id)
     },
-    [assetsById, makeClip, updateTracks]
+    [assetsById, makeClip, updateTracks, addAudioClip, addOverlayClip, tracks]
   )
 
   const cutRangesOp = useCallback(
@@ -514,7 +725,7 @@ export default function EditScreen({
 
   // --- Media import (supapaste) ------------------------------------------------
 
-  const { importPaths, renameAsset, deleteAssets } = useProjectMedia({
+  const { importPaths, importForOverlay, renameAsset, deleteAssets } = useProjectMedia({
     project,
     assets,
     mediaFolders,
@@ -665,7 +876,10 @@ export default function EditScreen({
       setSelectedZoomId,
       setPreviewCursor,
       patchClipAnywhere,
-      updateZoom
+      updateZoom,
+      onEditTextClip: setEditingTextId,
+      gridEnabledRef,
+      snapGuidesRef
     })
 
   // --- Derived view state ------------------------------------------------------------
@@ -678,6 +892,28 @@ export default function EditScreen({
   const selectedClip = allClips(tracks).find((c) => c.id === selectedClipId) ?? null
   const focusedAsset = assets.find((asset) => asset.id === focusedAssetId) ?? null
   const hasWebcam = sequence.clips.some((c) => Boolean(c.asset.cameraUrl))
+
+  // Selecting an overlay element (text or media with a transform) reveals the
+  // Element inspector so its properties are one click away.
+  useEffect(() => {
+    if (selectedClip && (selectedClip.text != null || selectedClip.transform != null)) {
+      setInspectorTab('element')
+    }
+    // Only react to which clip is selected, not to edits of that clip.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedClipId])
+
+  // Inline text-edit target: the text element being edited on the preview canvas.
+  const editingClip = editingTextId ? allClips(tracks).find((c) => c.id === editingTextId) : null
+  const textEdit =
+    editingClip && editingClip.text && editingClip.transform
+      ? {
+          clipId: editingClip.id,
+          text: editingClip.text,
+          cx: editingClip.transform.cx,
+          cy: editingClip.transform.cy
+        }
+      : null
 
   useEffect(() => {
     if (focusedAssetId && !assets.some((asset) => asset.id === focusedAssetId)) {
@@ -766,7 +1002,7 @@ export default function EditScreen({
           <aside aria-label="Media panel" className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-bg">
             <MediaPanel
               assets={assets}
-              onAdd={(assetId) => insertAssetClip(assetId)}
+              onAdd={addAssetToTimeline}
               onImportPaths={(paths) => void importPaths(paths)}
               onRename={renameAsset}
               onFocusAsset={focusAsset}
@@ -801,6 +1037,10 @@ export default function EditScreen({
             cropApplied={!isFullSourceCrop(style.crop)}
             onToggleCrop={toggleScreenCrop}
             onResetCrop={resetScreenCrop}
+            onAddText={addTextOverlay}
+            onAddImage={addImageOverlay}
+            gridEnabled={gridEnabled}
+            onToggleGrid={() => setGridEnabled((v) => !v)}
             previewHostRef={previewHostRef}
             canvasRef={canvasRef}
             previewFullscreen={previewFullscreen}
@@ -826,6 +1066,28 @@ export default function EditScreen({
             playing={playing}
             time={time}
             durationSec={sequence.durationSec}
+            textEdit={textEdit}
+            onTextInput={(value) => {
+              if (!editingTextId) return
+              patchClipAnywhere(editingTextId, (c) => (c.text ? { ...c, text: { ...c.text, text: value } } : c))
+              dirtyRef.current = true
+            }}
+            onTextEditCommit={() => setEditingTextId(null)}
+          />
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/*,video/*"
+            multiple
+            className="hidden"
+            onChange={(e) => {
+              const paths = pathsFromFileList(Array.from(e.target.files ?? []))
+              e.target.value = ''
+              if (paths.length === 0) return
+              void importForOverlay(paths).then((imported) => {
+                imported.forEach((asset) => overlayAssetAtPlayhead(asset))
+              })
+            }}
           />
 
           <div
@@ -863,6 +1125,7 @@ export default function EditScreen({
               onRedetectZooms={redetectZooms}
               selectedClip={selectedClip}
               onSetClipVolume={(clipId, volume) => patchClipAnywhere(clipId, (c) => ({ ...c, volume }))}
+              onPatchClip={patchClipAnywhere}
               hasWebcam={hasWebcam}
               ai={ai}
             />
@@ -882,6 +1145,11 @@ export default function EditScreen({
           canUndo={canUndo}
           onRedo={redo}
           canRedo={canRedo}
+          onRecordClip={() => window.recorder.newRecording()}
+          voiceoverRecording={voiceover.recording}
+          voiceoverElapsed={voiceover.elapsed}
+          onStartVoiceover={startVoiceover}
+          onStopVoiceover={() => void voiceover.stop()}
           timelineZoom={timelineZoom}
           onTimelineZoom={setTimelineZoom}
           duration={sequence.durationSec}

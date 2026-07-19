@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { AssetKind } from '@shared/types'
-import { trackAcceptsKind } from '@/engine/edits'
+import { moduleType, trackAcceptsModule, type ModuleType } from '@/engine/edits'
 import type { ZoomRegion } from '@/engine/types'
 import { formatTime } from '@/util/format'
 import { cn } from '@/ui'
@@ -123,8 +122,13 @@ export default function Timeline({
     position: 'before' | 'after'
   } | null>(null)
 
-  const trackKinds = useMemo(
-    () => new Map(tracks.map((t) => [t.id, t.clips.map((c) => c.kind)] as const)),
+  const trackModules = useMemo(
+    () =>
+      new Map(
+        tracks.map(
+          (t) => [t.id, t.clips.map((c): ModuleType => (c.isText ? 'text' : moduleType(c.kind)))] as const
+        )
+      ),
     [tracks]
   )
   const resolveTrackAt = useCallback((clientY: number): string | null => {
@@ -135,11 +139,11 @@ export default function Timeline({
     return null
   }, [])
   const accepts = useCallback(
-    (trackId: string, kind: AssetKind): boolean => {
-      const kinds = trackKinds.get(trackId)
-      return kinds != null && trackAcceptsKind(kinds, kind)
+    (trackId: string, module: ModuleType): boolean => {
+      const modules = trackModules.get(trackId)
+      return modules != null && trackAcceptsModule(modules, module)
     },
-    [trackKinds]
+    [trackModules]
   )
   const crossFor = useCallback(
     (currentTrackId: string): CrossTrackDrag => ({

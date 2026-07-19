@@ -1,5 +1,15 @@
 import { ASPECTS, type AspectId } from '@/engine/types'
-import { AspectIcon, ChevronDownIcon, CropIcon, EyeIcon, FilmIcon, MaskIcon } from '@/components/icons'
+import {
+  AspectIcon,
+  ChevronDownIcon,
+  CropIcon,
+  EyeIcon,
+  FilmIcon,
+  GridIcon,
+  ImageIcon,
+  MaskIcon,
+  TextIcon
+} from '@/components/icons'
 import { Button, Menu, MenuItem, SegmentButton, SegmentGroup } from '@/ui'
 
 const PT_BTN = 'h-7 gap-1.5 rounded-lg px-2.5 py-0 text-[11px]'
@@ -14,6 +24,10 @@ interface PreviewToolbarProps {
   cropApplied: boolean
   onToggleCrop: () => void
   onResetCrop: () => void
+  onAddText: () => void
+  onAddImage: () => void
+  gridEnabled: boolean
+  onToggleGrid: () => void
 }
 
 /** "Source" reads as "Auto" in the toolbar (matches Screen Studio). */
@@ -33,7 +47,11 @@ export default function PreviewToolbar({
   cropActive,
   cropApplied,
   onToggleCrop,
-  onResetCrop
+  onResetCrop,
+  onAddText,
+  onAddImage,
+  gridEnabled,
+  onToggleGrid
 }: PreviewToolbarProps): React.JSX.Element {
   return (
     <div className="relative z-10 flex min-w-0 flex-shrink-0 flex-wrap items-center justify-center gap-editor-gap pb-editor-gap">
@@ -100,6 +118,25 @@ export default function PreviewToolbar({
               Reset
             </Button>
           )}
+          <Button size="sm" className={PT_BTN} onClick={onAddText} title="Add text">
+            <TextIcon size={13} />
+            <span>Text</span>
+          </Button>
+          <Button size="sm" className={PT_BTN} onClick={onAddImage} title="Add image overlay">
+            <ImageIcon size={13} />
+            <span>Image</span>
+          </Button>
+          <Button
+            size="sm"
+            className={PT_BTN}
+            variant={gridEnabled ? 'primary' : 'secondary'}
+            onClick={onToggleGrid}
+            title="Toggle alignment grid"
+            aria-pressed={gridEnabled}
+          >
+            <GridIcon size={13} />
+            <span>Grid</span>
+          </Button>
           <Button size="sm" className={PT_BTN} disabled title="Mask (coming soon)">
             <MaskIcon size={13} />
             <span>Mask</span>

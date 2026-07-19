@@ -35,6 +35,9 @@ export interface ProjectMediaDeps {
 
 export interface ProjectMedia {
   importPaths: (paths: string[]) => Promise<void>
+  /** Import media into the bin only (no main-track clip) and return the probed
+   * assets, so the caller can place them as overlays itself. */
+  importForOverlay: (paths: string[]) => Promise<LoadedAsset[]>
   renameAsset: (assetId: string, name: string) => void
   deleteAssets: (assetIds: string[]) => Promise<string[]>
 }
@@ -63,7 +66,7 @@ export function useProjectMedia(deps: ProjectMediaDeps): ProjectMedia {
   } = deps
 
   const addLoadedAssets = useCallback(
-    async (loaded: LoadedAsset[], appendClips = true): Promise<void> => {
+    async (loaded: LoadedAsset[], appendClips = true): Promise<LoadedAsset[]> => {
       const probed: LoadedAsset[] = []
       for (const a of loaded) {
         try {
@@ -72,7 +75,7 @@ export function useProjectMedia(deps: ProjectMediaDeps): ProjectMedia {
           console.error('probe failed', a.source, err)
         }
       }
-      if (probed.length === 0) return
+      if (probed.length === 0) return []
       setAssets((prev) => [...prev, ...probed])
       if (appendClips) {
         const newClips = probed.map((a) => ({
@@ -86,6 +89,7 @@ export function useProjectMedia(deps: ProjectMediaDeps): ProjectMedia {
         }))
         updateClips((cs) => [...cs, ...newClips])
       }
+      return probed
     },
     [updateClips, setAssets]
   )
@@ -121,19 +125,19 @@ export function useProjectMedia(deps: ProjectMediaDeps): ProjectMedia {
       setPlayingBoth(false)
       for (const pooled of pool.all()) {
         if (!deleted.has(pooled.asset.id)) continue
-        for (const element of [pooled.video, pooled.mic, pooled.camera]) element?.pause()
+        for (const element of [pooled.video, pooled.audio, pooled.mic, pooled.camera]) element?.pause()
       }
       setAssets((previous) => previous.filter((asset) => !deleted.has(asset.id)))
       updateTracks((previous) =>
         previous.map((track) => ({
           ...track,
-          clips: track.clips.filter((clip) => !deleted.has(clip.assetId))
+          clips: track.clips.filter((clip) => !(clip.assetId != null && deleted.has(clip.assetId)))
         }))
       )
       setSelectedClipIds((current) =>
         current.filter((id) => {
           const clip = allClips(docRef.current.tracks).find((item) => item.id === id)
-          return !(clip && deleted.has(clip.assetId))
+          return !(clip && clip.assetId != null && deleted.has(clip.assetId))
         })
       )
       setFocusedAssetId((currentId) => (currentId && deleted.has(currentId) ? null : currentId))
@@ -159,6 +163,14 @@ export function useProjectMedia(deps: ProjectMediaDeps): ProjectMedia {
     async (paths: string[]): Promise<void> => {
       const loaded = await window.projects.importFiles(project.folder, paths)
       await addLoadedAssets(loaded)
+    },
+    [project.folder, addLoadedAssets]
+  )
+
+  const importForOverlay = useCallback(
+    async (paths: string[]): Promise<LoadedAsset[]> => {
+      const loaded = await window.projects.importFiles(project.folder, paths)
+      return addLoadedAssets(loaded, false)
     },
     [project.folder, addLoadedAssets]
   )
@@ -235,5 +247,5 @@ export function useProjectMedia(deps: ProjectMediaDeps): ProjectMedia {
     [project.folder, updateClips, setAssets, styleRef]
   )
 
-  return { importPaths, renameAsset, deleteAssets }
+  return { importPaths, importForOverlay, renameAsset, deleteAssets }
 }

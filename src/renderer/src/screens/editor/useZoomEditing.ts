@@ -108,7 +108,7 @@ export function useZoomEditing(deps: ZoomEditingDeps): ZoomEditing {
   const redetectZooms = useCallback((): void => {
     updateClips((cs) =>
       cs.map((c) => {
-        const analysis = analyses.get(c.assetId)
+        const analysis = c.assetId ? analyses.get(c.assetId) : undefined
         if (!analysis) return c
         return { ...c, zooms: segmentsToRegions(analysis.segments, styleRef.current.zoomIntensity) }
       })
