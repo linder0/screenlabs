@@ -61,6 +61,7 @@ import { probeAsset } from './editor/probeAsset'
 import { useCanvasInteractions } from './editor/useCanvasInteractions'
 import { useClipClipboard } from './editor/useClipClipboard'
 import LiveMonitor from './editor/LiveMonitor'
+import { type TextPreset } from './editor/textPresets'
 import { useLiveOutput } from './editor/useLiveOutput'
 import { useVoiceover, type VoiceoverCapture } from './editor/useVoiceover'
 import { useEditorHotkeys } from './editor/useEditorHotkeys'
@@ -387,10 +388,15 @@ export default function EditScreen({
         if (audioTrack) {
           return ts.map((t) => (t.id === audioTrack.id ? { ...t, clips: [...t.clips, clip] } : t))
         }
-        const n = ts.filter((t) => t.kind === 'overlay').length
+        // Number per medium: only existing audio tracks count toward the name.
+        const audioCount = ts.filter(
+          (t) =>
+            t.kind === 'overlay' &&
+            t.clips.map((c) => clipModuleType(c, kindOf)).find(Boolean) === 'audio'
+        ).length
         const track: TrackDoc = {
           id: newTrackId(),
-          name: n === 0 ? 'Voiceover' : `Voiceover ${n + 1}`,
+          name: `Voiceover ${audioCount + 1}`,
           kind: 'overlay',
           hidden: false,
           muted: false,
@@ -546,8 +552,16 @@ export default function EditScreen({
         if (compatible) {
           return ts.map((t) => (t.id === compatible.id ? { ...t, clips: [...t.clips, clip] } : t))
         }
-        const label: Record<ModuleType, string> = { text: 'Text', audio: 'Audio', image: 'Overlay', video: 'Overlay' }
-        const name = `${mod ? label[mod] : 'Overlay'} ${overlays.length + 1}`
+        // Number new tracks per medium ("Text 1", "Voiceover 2"), not by the
+        // total overlay count — a first text track should never read "Text 4".
+        const label: Record<ModuleType, string> = { text: 'Text', audio: 'Voiceover', image: 'Overlay', video: 'Overlay' }
+        const newLabel = mod ? label[mod] : 'Overlay'
+        const labelOf = (t: TrackDoc): string | null => {
+          const m = t.clips.map((c) => clipModuleType(c, kindOf)).find(Boolean)
+          return m ? label[m] : null
+        }
+        const sameLabelCount = overlays.filter((t) => labelOf(t) === newLabel).length
+        const name = `${newLabel} ${sameLabelCount + 1}`
         return [
           ...ts,
           { id: newTrackId(), name, kind: 'overlay', hidden: false, muted: false, locked: false, clips: [clip] }
@@ -557,33 +571,38 @@ export default function EditScreen({
     [updateTracks, kindOf]
   )
 
-  // Insert a new text element centered on the scene at the playhead, select it,
-  // open the Element inspector, and immediately enter inline editing.
-  const addTextOverlay = useCallback((): void => {
-    const id = newClipId()
-    const clip: ClipDoc = {
-      id,
-      inSec: 0,
-      outSec: IMAGE_CLIP_SEC,
-      volume: 1,
-      zooms: [],
-      offsetSec: Math.max(0, timeRef.current),
-      transform: { ...DEFAULT_OVERLAY_TRANSFORM },
-      text: {
-        text: 'Text',
-        fontFamily: DEFAULT_TEXT_FONT,
-        fontSizeRel: 0.08,
-        color: '#ffffff',
-        align: 'center'
+  // Insert a new text element at the playhead (optionally styled/placed by a
+  // preset), select it, open the Element inspector, and enter inline editing.
+  const addTextOverlay = useCallback(
+    (preset?: TextPreset): void => {
+      const id = newClipId()
+      const clip: ClipDoc = {
+        id,
+        inSec: 0,
+        outSec: IMAGE_CLIP_SEC,
+        volume: 1,
+        zooms: [],
+        offsetSec: Math.max(0, timeRef.current),
+        transform: { ...DEFAULT_OVERLAY_TRANSFORM, ...preset?.transform },
+        text: preset
+          ? { ...preset.text }
+          : {
+              text: 'Text',
+              fontFamily: DEFAULT_TEXT_FONT,
+              fontSizeRel: 0.08,
+              color: '#ffffff',
+              align: 'center'
+            }
       }
-    }
-    addOverlayClip(clip)
-    setSelectedClipId(id)
-    setSelectedZoomId(null)
-    setInspectorTab('element')
-    setEditingTextId(id)
-    dirtyRef.current = true
-  }, [addOverlayClip, setSelectedClipId, setSelectedZoomId, timeRef])
+      addOverlayClip(clip)
+      setSelectedClipId(id)
+      setSelectedZoomId(null)
+      setInspectorTab('element')
+      setEditingTextId(id)
+      dirtyRef.current = true
+    },
+    [addOverlayClip, setSelectedClipId, setSelectedZoomId, timeRef]
+  )
 
   // Place a media asset as an overlay element at the playhead.
   const overlayAssetAtPlayhead = useCallback(
@@ -1022,6 +1041,7 @@ export default function EditScreen({
             <MediaPanel
               assets={assets}
               onAdd={addAssetToTimeline}
+              onAddTextPreset={addTextOverlay}
               onImportPaths={(paths) => void importPaths(paths)}
               onRename={renameAsset}
               onFocusAsset={focusAsset}
@@ -1056,7 +1076,7 @@ export default function EditScreen({
             cropApplied={!isFullSourceCrop(style.crop)}
             onToggleCrop={toggleScreenCrop}
             onResetCrop={resetScreenCrop}
-            onAddText={addTextOverlay}
+            onAddText={() => addTextOverlay()}
             onAddImage={addImageOverlay}
             gridEnabled={gridEnabled}
             onToggleGrid={() => setGridEnabled((v) => !v)}

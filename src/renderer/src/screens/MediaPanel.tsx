@@ -5,6 +5,7 @@ import { ChevronDownIcon, FolderIcon, GridIcon, ListIcon, PlusIcon, TrashIcon } 
 import { formatTime } from '@/util/format'
 import { pathsFromFileList } from '@/util/files'
 import { cn, ConfirmDialog } from '@/ui'
+import { TEXT_PRESETS, type TextPreset } from './editor/textPresets'
 import { ASSET_DRAG_TYPE } from './timeline/ClipsLane'
 
 type ViewMode = 'list' | 'grid'
@@ -88,6 +89,7 @@ function beginAssetDrag(event: React.DragEvent<HTMLElement>, assetId: string): v
 export default function MediaPanel({
   assets,
   onAdd,
+  onAddTextPreset,
   onImportPaths,
   onRename,
   onFocusAsset,
@@ -98,6 +100,8 @@ export default function MediaPanel({
 }: {
   assets: LoadedAsset[]
   onAdd: (assetId: string) => void
+  /** Insert a text element styled by a preset (Title, Lower third, ...). */
+  onAddTextPreset: (preset: TextPreset) => void
   onImportPaths: (paths: string[]) => void
   onRename: (assetId: string, name: string) => void
   onFocusAsset: (assetId: string | null) => void
@@ -438,6 +442,11 @@ export default function MediaPanel({
           }
         }}
       >
+        <TextPresetsGroup
+          open={!collapsed.has('text-presets')}
+          onToggle={() => toggleGroup('text-presets')}
+          onInsert={onAddTextPreset}
+        />
         {assets.length === 0 && folders.length === 0 ? (
           <div className="rounded-lg border border-dashed border-border p-4 text-center text-[11px] leading-[1.6] text-fg-dim">
             Paste, drop, or import any video or image — it lands here instantly.
@@ -1060,5 +1069,80 @@ function EditableName({
     >
       {name}
     </span>
+  )
+}
+
+/** Canva-style reusable text inserts: a collapsible group of preset styles
+ * (Title, Lower third, ...) that drop a pre-configured text element at the
+ * playhead. Presets are static data, not assets — nothing here is a file. */
+function TextPresetsGroup({
+  open,
+  onToggle,
+  onInsert
+}: {
+  open: boolean
+  onToggle: () => void
+  onInsert: (preset: TextPreset) => void
+}): React.JSX.Element {
+  return (
+    <div>
+      <div className="group/folder flex w-full items-center gap-2 rounded-md px-1 py-1 text-left transition-colors hover:bg-panel-hover">
+        <button
+          type="button"
+          className={cn('flex-shrink-0 cursor-pointer text-fg-dim transition-transform', !open && '-rotate-90')}
+          onClick={onToggle}
+          aria-label={open ? 'Collapse Text' : 'Expand Text'}
+          aria-expanded={open}
+        >
+          <ChevronDownIcon size={14} />
+        </button>
+        <button
+          type="button"
+          className="min-w-0 flex-1 cursor-pointer truncate text-left text-[10px] tracking-[0.06em] text-fg-dim uppercase"
+          onClick={onToggle}
+        >
+          Text
+        </button>
+        <span className="flex-shrink-0 pr-1 text-[10px] text-fg-dim/50 tabular-nums">{TEXT_PRESETS.length}</span>
+      </div>
+      {open && (
+        <div className="flex flex-col">
+          {TEXT_PRESETS.map((preset) => (
+            <div
+              key={preset.id}
+              className="group relative flex cursor-pointer items-center gap-2 rounded-md py-0.5 pr-1 pl-2 select-none transition-colors hover:bg-panel-hover"
+              onClick={() => onInsert(preset)}
+              title={`Insert a ${preset.name.toLowerCase()} text element at the playhead`}
+            >
+              <div className="flex aspect-video h-7 flex-shrink-0 items-center justify-center overflow-hidden rounded border border-border bg-black">
+                <span
+                  className="leading-none"
+                  style={{
+                    color: preset.text.color,
+                    fontWeight: preset.text.bold ? 700 : 400,
+                    fontStyle: preset.text.italic ? 'italic' : 'normal',
+                    fontSize: `${Math.max(8, Math.min(15, preset.text.fontSizeRel * 110))}px`,
+                    background: preset.text.background,
+                    padding: preset.text.background ? '1px 4px' : undefined,
+                    borderRadius: preset.text.background ? 2 : undefined
+                  }}
+                >
+                  Aa
+                </span>
+              </div>
+              <span className="min-w-0 flex-1 truncate text-[12px] text-fg-dim group-hover:text-fg">
+                {preset.name}
+              </span>
+              <span
+                className="hidden h-5 w-5 flex-shrink-0 items-center justify-center rounded-md text-fg-dim group-hover:flex hover:bg-accent hover:text-bg"
+                aria-hidden
+              >
+                <PlusIcon size={13} />
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
   )
 }
