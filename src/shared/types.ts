@@ -215,6 +215,33 @@ export interface TextContent {
   paddingRel?: number
 }
 
+/** Blend modes an overlay layer can composite with (a curated subset of the
+ * canvas GlobalCompositeOperation set; 'add' maps to 'lighter'). */
+export type OverlayBlendMode =
+  | 'normal'
+  | 'add'
+  | 'multiply'
+  | 'screen'
+  | 'overlay'
+  | 'darken'
+  | 'lighten'
+  | 'color-dodge'
+  | 'difference'
+  | 'exclusion'
+
+export const OVERLAY_BLEND_MODES: OverlayBlendMode[] = [
+  'normal',
+  'add',
+  'multiply',
+  'screen',
+  'overlay',
+  'darken',
+  'lighten',
+  'color-dodge',
+  'difference',
+  'exclusion'
+]
+
 /** Normalized placement of an overlay clip within the output canvas. */
 export interface OverlayTransform {
   /** Center, 0..1 of canvas width/height. */
@@ -226,6 +253,10 @@ export interface OverlayTransform {
   widthScale?: number
   /** Optional non-destructive crop into the source image/video. */
   crop?: OverlayCrop
+  /** Layer opacity 0..1 (default 1). */
+  opacity?: number
+  /** How the layer composites over the scene (default 'normal'). */
+  blendMode?: OverlayBlendMode
 }
 
 /** A clip on the timeline: a trimmed window into an asset, or a text element.

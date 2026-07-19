@@ -18,6 +18,7 @@ import {
 } from '../src/renderer/src/engine/edits'
 import { collectClips, planDuplicate, planPaste } from '../src/renderer/src/engine/clipboard'
 import { canvasPointToVideo, computeCardLayout, videoPointToCanvas } from '../src/renderer/src/engine/layout'
+import { overlayDraw, overlayHasVisual, overlayMediaAsset } from '../src/renderer/src/engine/overlaySources'
 import { buildSequence } from '../src/renderer/src/engine/sequence'
 import { snapRect } from '../src/renderer/src/engine/snap'
 import { DEFAULT_STYLE, outputDimensions } from '../src/renderer/src/engine/types'
@@ -317,6 +318,34 @@ const seqT = buildSequence([mainTrack(clips), textTrack], assets, new Map())
 const txHit = seqT.overlaysAt(2)
 check('text overlay is active without an asset', txHit.length === 1 && txHit[0].overlay.text?.text === 'Hello')
 check('text overlay carries no media asset', txHit[0]?.overlay.asset === undefined)
+
+// --- Overlay source mapping (shared by preview + export) ----------------------
+const textOverlayRt = txHit[0].overlay
+check('overlayDraw maps text without media', overlayDraw(textOverlayRt, null)?.kind === 'text')
+check('overlayMediaAsset is null for text', overlayMediaAsset(textOverlayRt) === null)
+const audioAsset: LoadedAsset = { ...fakeAsset('vo', 5), kind: 'audio', hasAudio: true }
+const audioOverlayRt = {
+  doc: clip('vo1', 'vo', 0, 5),
+  asset: audioAsset,
+  track: overlayTrack,
+  offsetSec: 0,
+  durationSec: 5,
+  transform: { cx: 0.5, cy: 0.5, scale: 0.3 }
+}
+check('audio overlays contribute no visual', overlayHasVisual(audioOverlayRt) === false)
+check('overlayDraw skips audio overlays', overlayDraw(audioOverlayRt, null) === null)
+const mediaOverlayRt = seq2.overlaysAt(11)[0].overlay
+const fakeSource = {} as CanvasImageSource
+const mediaDraw = overlayDraw(mediaOverlayRt, { source: fakeSource, width: 1920, height: 1080 })
+check('overlayDraw maps media with a frame', mediaDraw?.kind === 'media' && mediaDraw.sourceWidth === 1920)
+check('overlayDraw skips media without a frame', overlayDraw(mediaOverlayRt, null) === null)
+check(
+  'overlayDraw carries opacity/blend from the transform',
+  overlayDraw(
+    { ...mediaOverlayRt, transform: { ...mediaOverlayRt.transform, opacity: 0.5, blendMode: 'add' } },
+    { source: fakeSource, width: 10, height: 10 }
+  )?.opacity === 0.5
+)
 
 // --- Edits --------------------------------------------------------------------
 const split = splitAt(clips, 3)

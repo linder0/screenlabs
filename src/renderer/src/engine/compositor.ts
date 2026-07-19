@@ -3,7 +3,7 @@ import { drawCursor, drawRipple } from './cursor'
 import { normalizeSourceCrop } from './crop'
 import { computeCardLayout, videoPointToCanvas, type CardLayout } from './layout'
 import type { SceneFrame, StyleSettings } from './types'
-import type { OverlayCrop, SourceCrop, TextContent } from '@shared/types'
+import type { OverlayBlendMode, OverlayCrop, SourceCrop, TextContent } from '@shared/types'
 
 /** A webcam frame source to composite as a floating bubble. */
 export interface WebcamOverlay {
@@ -32,6 +32,10 @@ export interface OverlayDraw {
   widthScale?: number
   /** Non-destructive source crop, normalized to the source dimensions. */
   crop?: OverlayCrop
+  /** Layer opacity 0..1 (default 1). */
+  opacity?: number
+  /** How the layer composites over the scene (default 'normal'). */
+  blendMode?: OverlayBlendMode
   /** Draw a selection outline (editor only). */
   selected?: boolean
   /** Draw edge handles for crop editing instead of corner resize handles. */
@@ -39,6 +43,20 @@ export interface OverlayDraw {
   /** Theme-aware editor selection colors. */
   selectionColor?: string
   selectionHandleOutline?: string
+}
+
+/** Map a persisted blend mode onto the canvas compositing operation. */
+const BLEND_TO_CANVAS_OP: Record<OverlayBlendMode, GlobalCompositeOperation> = {
+  normal: 'source-over',
+  add: 'lighter',
+  multiply: 'multiply',
+  screen: 'screen',
+  overlay: 'overlay',
+  darken: 'darken',
+  lighten: 'lighten',
+  'color-dodge': 'color-dodge',
+  difference: 'difference',
+  exclusion: 'exclusion'
 }
 
 export function normalizedOverlayCrop(crop?: OverlayCrop): OverlayCrop {
@@ -316,7 +334,91 @@ function drawTextOverlay(
   ctx.restore()
 }
 
-/** Composite overlay-track elements: media PiP cards and text elements. */
+/** Painted rectangle of an overlay, in canvas pixels. */
+interface OverlayBox {
+  x: number
+  y: number
+  w: number
+  h: number
+}
+
+/**
+ * Per-medium overlay renderer: how to measure the painted box and how to paint
+ * it. Registered by kind so `drawOverlays`/`overlayRect` stay generic — adding
+ * a medium (shader, live feed, generator...) is one new entry here plus the
+ * `overlayDraw` mapping in overlaySources.ts.
+ */
+interface OverlayRenderer {
+  /** Painted box; null when the draw payload can't render (e.g. no media). */
+  measure(ctx: CanvasRenderingContext2D, o: OverlayDraw, w: number, h: number): OverlayBox | null
+  /** Paint the overlay and return the painted box (null = skipped). */
+  draw(ctx: CanvasRenderingContext2D, o: OverlayDraw, w: number, h: number): OverlayBox | null
+}
+
+function mediaOverlayBox(o: OverlayDraw, canvasWidth: number, canvasHeight: number): OverlayBox | null {
+  if (!o.sourceWidth || !o.sourceHeight || o.sourceWidth <= 0 || o.sourceHeight <= 0) return null
+  const crop = normalizedOverlayCrop(o.crop)
+  const h = Math.max(16, o.scale * canvasHeight)
+  const w = h * ((o.sourceWidth * crop.width) / Math.max(1e-6, o.sourceHeight * crop.height)) * (o.widthScale ?? 1)
+  return { x: o.cx * canvasWidth - w / 2, y: o.cy * canvasHeight - h / 2, w, h }
+}
+
+const mediaRenderer: OverlayRenderer = {
+  measure: (_ctx, o, w, h) => mediaOverlayBox(o, w, h),
+  draw(ctx, o, canvasWidth, canvasHeight) {
+    const box = mediaOverlayBox(o, canvasWidth, canvasHeight)
+    if (!box || !o.source) return null
+    const refScale = canvasHeight / 1080
+    const crop = normalizedOverlayCrop(o.crop)
+    const radius = Math.min(10 * refScale, box.w / 2, box.h / 2)
+    const path = new Path2D()
+    path.roundRect(box.x, box.y, box.w, box.h, radius)
+
+    ctx.save()
+    ctx.shadowColor = 'rgba(0,0,0,0.4)'
+    ctx.shadowBlur = 24 * refScale
+    ctx.shadowOffsetY = 10 * refScale
+    ctx.fillStyle = '#000'
+    ctx.fill(path)
+    ctx.restore()
+
+    ctx.save()
+    ctx.clip(path)
+    ctx.drawImage(
+      o.source,
+      crop.x * o.sourceWidth!,
+      crop.y * o.sourceHeight!,
+      crop.width * o.sourceWidth!,
+      crop.height * o.sourceHeight!,
+      box.x,
+      box.y,
+      box.w,
+      box.h
+    )
+    ctx.restore()
+    return box
+  }
+}
+
+const textRenderer: OverlayRenderer = {
+  measure: (ctx, o, w, h) => (o.text ? measureTextOverlay(ctx, o, w, h) : null),
+  draw(ctx, o, w, h) {
+    if (!o.text) return null
+    drawTextOverlay(ctx, o, w, h)
+    return measureTextOverlay(ctx, o, w, h)
+  }
+}
+
+const OVERLAY_RENDERERS: Record<'media' | 'text', OverlayRenderer> = {
+  media: mediaRenderer,
+  text: textRenderer
+}
+
+const overlayKind = (o: Pick<OverlayDraw, 'kind' | 'text'>): 'media' | 'text' =>
+  o.kind ?? (o.text ? 'text' : 'media')
+
+/** Composite overlay-track elements via the per-medium renderer registry,
+ * applying layer opacity/blend generically so every medium supports them. */
 export function drawOverlays(
   ctx: CanvasRenderingContext2D,
   overlays: OverlayDraw[],
@@ -325,52 +427,22 @@ export function drawOverlays(
 ): void {
   const refScale = canvasHeight / 1080
   for (const o of overlays) {
-    let rect: { x: number; y: number; w: number; h: number }
+    const renderer = OVERLAY_RENDERERS[overlayKind(o)]
 
-    if (o.kind === 'text' || o.text) {
-      drawTextOverlay(ctx, o, canvasWidth, canvasHeight)
-      rect = measureTextOverlay(ctx, o, canvasWidth, canvasHeight)
-    } else {
-      if (!o.source || !o.sourceWidth || !o.sourceHeight || o.sourceWidth <= 0 || o.sourceHeight <= 0) continue
-      const crop = normalizedOverlayCrop(o.crop)
-      const h = Math.max(16, o.scale * canvasHeight)
-      const w = h * ((o.sourceWidth * crop.width) / (o.sourceHeight * crop.height)) * (o.widthScale ?? 1)
-      const x = o.cx * canvasWidth - w / 2
-      const y = o.cy * canvasHeight - h / 2
-      const radius = Math.min(10 * refScale, w / 2, h / 2)
-      const path = new Path2D()
-      path.roundRect(x, y, w, h, radius)
+    ctx.save()
+    ctx.globalAlpha = clamp01(o.opacity ?? 1)
+    ctx.globalCompositeOperation = BLEND_TO_CANVAS_OP[o.blendMode ?? 'normal']
+    const rect = renderer.draw(ctx, o, canvasWidth, canvasHeight)
+    ctx.restore()
 
-      ctx.save()
-      ctx.shadowColor = 'rgba(0,0,0,0.4)'
-      ctx.shadowBlur = 24 * refScale
-      ctx.shadowOffsetY = 10 * refScale
-      ctx.fillStyle = '#000'
-      ctx.fill(path)
-      ctx.restore()
-
-      ctx.save()
-      ctx.clip(path)
-      ctx.drawImage(
-        o.source,
-        crop.x * o.sourceWidth,
-        crop.y * o.sourceHeight,
-        crop.width * o.sourceWidth,
-        crop.height * o.sourceHeight,
-        x,
-        y,
-        w,
-        h
-      )
-      ctx.restore()
-      rect = { x, y, w, h }
-    }
-
-    if (o.selected) {
+    // Selection chrome draws at full opacity in normal blend, above the layer.
+    if (rect && o.selected) {
       drawSelectionHandles(ctx, rect, refScale, o.selectionColor, o.selectionHandleOutline)
     }
   }
 }
+
+const clamp01 = (v: number): number => Math.min(1, Math.max(0, v))
 
 /** Selection outline plus 8 resize handles around a rect (editor only). */
 function drawSelectionHandles(
@@ -416,10 +488,13 @@ export function overlayRect(
   canvasHeight: number,
   ctx?: CanvasRenderingContext2D
 ): { x: number; y: number; w: number; h: number } {
-  if ((o.kind === 'text' || o.text) && ctx) {
-    const { x, y, w, h } = measureTextOverlay(ctx, o, canvasWidth, canvasHeight)
-    return { x, y, w, h }
+  const draw = o as OverlayDraw
+  if (ctx) {
+    const box = OVERLAY_RENDERERS[overlayKind(draw)].measure(ctx, draw, canvasWidth, canvasHeight)
+    if (box) return box
   }
+  // Fallback (no ctx, or unmeasurable): media geometry with defaulted dims so
+  // hit-testing still returns a stable box instead of throwing.
   const crop = normalizedOverlayCrop(o.crop)
   const h = Math.max(16, o.scale * canvasHeight)
   const w =

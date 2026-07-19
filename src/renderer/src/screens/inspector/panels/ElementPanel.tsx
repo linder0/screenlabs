@@ -1,6 +1,54 @@
-import type { ClipDoc, OverlayTransform, TextContent } from '@shared/types'
+import {
+  OVERLAY_BLEND_MODES,
+  type ClipDoc,
+  type OverlayBlendMode,
+  type OverlayTransform,
+  type TextContent
+} from '@shared/types'
 import { Button, Slider } from '@/ui'
 import { ChoiceGroup, Divider, FieldLabel, Note, SectionHeading, ToggleRow, pct } from '../primitives'
+
+/** Layer compositing controls (opacity + blend) shared by every element type. */
+function LayerSection({
+  transform,
+  onPatch
+}: {
+  transform: OverlayTransform
+  onPatch: (patch: Partial<OverlayTransform>) => void
+}): React.JSX.Element {
+  return (
+    <Divider>
+      <SectionHeading>Layer</SectionHeading>
+      <Slider
+        label="Opacity"
+        value={transform.opacity ?? 1}
+        min={0}
+        max={1}
+        step={0.01}
+        onChange={(v) => onPatch({ opacity: v >= 0.995 ? undefined : v })}
+        format={pct}
+      />
+      <div className="mt-3">
+        <FieldLabel>Blend mode</FieldLabel>
+        <select
+          value={transform.blendMode ?? 'normal'}
+          onChange={(e) =>
+            onPatch({
+              blendMode: e.target.value === 'normal' ? undefined : (e.target.value as OverlayBlendMode)
+            })
+          }
+          className="w-full cursor-pointer rounded-md border border-border bg-panel-2 px-2 py-1.5 text-[12px] text-fg outline-none focus:border-accent"
+        >
+          {OVERLAY_BLEND_MODES.map((mode) => (
+            <option key={mode} value={mode}>
+              {mode === 'color-dodge' ? 'Color dodge' : mode[0].toUpperCase() + mode.slice(1)}
+            </option>
+          ))}
+        </select>
+      </div>
+    </Divider>
+  )
+}
 
 /**
  * Properties for the selected overlay element: text typography for text
@@ -25,6 +73,9 @@ export function ElementPanel({
       </section>
     )
   }
+
+  const patchTransform = (patch: Partial<OverlayTransform>): void =>
+    onPatchClip(clip.id, (c) => (c.transform ? { ...c, transform: { ...c.transform, ...patch } } : c))
 
   if (clip.text != null) {
     const text = clip.text
@@ -123,6 +174,8 @@ export function ElementPanel({
           )}
         </Divider>
 
+        {clip.transform && <LayerSection transform={clip.transform} onPatch={patchTransform} />}
+
         <Note>Double-click the text on the preview to edit it inline. Drag a corner to resize.</Note>
       </section>
     )
@@ -130,8 +183,6 @@ export function ElementPanel({
 
   // Media overlay (image/video) transform.
   const transform = clip.transform as OverlayTransform
-  const patchTransform = (patch: Partial<OverlayTransform>): void =>
-    onPatchClip(clip.id, (c) => (c.transform ? { ...c, transform: { ...c.transform, ...patch } } : c))
 
   return (
     <section>
@@ -179,6 +230,7 @@ export function ElementPanel({
           </Button>
         </Divider>
       ) : null}
+      <LayerSection transform={transform} onPatch={patchTransform} />
       <Note>Drag on the preview to move, drag a corner to resize, or double-click an image to crop.</Note>
     </section>
   )

@@ -2,6 +2,7 @@ import { ArrayBufferTarget, Muxer } from 'mp4-muxer'
 import { renderTimelineAudio } from './audio'
 import { fillBackground } from './backgrounds'
 import { drawOverlays, drawScene, type OverlayDraw } from './compositor'
+import { overlayDraw, overlayMediaAsset, type MediaFrame } from './overlaySources'
 import type { Sequence } from './sequence'
 import type { StyleSettings } from './types'
 
@@ -126,29 +127,26 @@ export async function exportMp4({
     const t = Math.min(i / FPS, sequence.durationSec - 0.001)
     const hit = sequence.clipAt(t)
 
-    // Overlay-track clips active at t, seeked to their own source time.
+    // Overlay-track clips active at t, seeked to their own source time. The
+    // per-medium draw mapping is shared with the preview via overlayDraw.
     const overlayDraws: OverlayDraw[] = []
     for (const { overlay, sourceT } of sequence.overlaysAt(t)) {
-      if (overlay.text) {
-        // Text elements have no media; the compositor draws them directly.
-        overlayDraws.push({ kind: 'text', text: overlay.text, ...overlay.transform })
-        continue
-      }
-      if (!overlay.asset) continue
-      try {
-        const media = await loadMedia(overlay.asset.id, overlay.asset.url, overlay.asset.kind !== 'image')
-        if (media.isVideo) {
-          await seekTo(media.el as HTMLVideoElement, Math.min(sourceT, Math.max(0, overlay.asset.durationSec - 0.05)))
+      const asset = overlayMediaAsset(overlay)
+      let media: MediaFrame | null = null
+      if (asset) {
+        try {
+          const loaded = await loadMedia(asset.id, asset.url, asset.kind !== 'image')
+          if (loaded.isVideo) {
+            await seekTo(loaded.el as HTMLVideoElement, Math.min(sourceT, Math.max(0, asset.durationSec - 0.05)))
+          }
+          media = { source: loaded.el, width: asset.width, height: asset.height }
+        } catch {
+          // Skip overlays whose media fails to load; the scene still renders.
+          continue
         }
-        overlayDraws.push({
-          source: media.el,
-          sourceWidth: overlay.asset.width,
-          sourceHeight: overlay.asset.height,
-          ...overlay.transform
-        })
-      } catch {
-        // Skip overlays whose media fails to load; the scene still renders.
       }
+      const draw = overlayDraw(overlay, media)
+      if (draw) overlayDraws.push(draw)
     }
 
     if (hit && !sequence.mainHidden) {

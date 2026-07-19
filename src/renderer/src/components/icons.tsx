@@ -239,11 +239,24 @@ export const ImageIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
 export const TextIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
   svg(size, <path d="M5 5h14M12 5v14M9 19h6" />, { strokeLinecap: 'round', strokeLinejoin: 'round' })
 
+export const BroadcastIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <circle cx="12" cy="12" r="2.2" />
+      <path d="M7.7 16.3a6 6 0 0 1 0-8.6M16.3 7.7a6 6 0 0 1 0 8.6M5 19a10 10 0 0 1 0-14M19 5a10 10 0 0 1 0 14" />
+    </>,
+    { strokeLinecap: 'round' }
+  )
+
 export const PlusIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
   svg(size, <path d="M12 5v14M5 12h14" />, { strokeLinecap: 'round' })
 
 export const MinusIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
   svg(size, <path d="M5 12h14" />, { strokeLinecap: 'round' })
+
+export const CloseIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(size, <path d="M6 6l12 12M18 6L6 18" />, { strokeLinecap: 'round' })
 
 /* Timeline zoom icons: magnifier with minus / plus / fit-brackets. */
 export const ZoomOutIcon = ({ size = 16 }: IconProps): React.JSX.Element =>

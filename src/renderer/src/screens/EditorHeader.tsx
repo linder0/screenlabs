@@ -1,12 +1,15 @@
 import Titlebar from '@/components/Titlebar'
-import { BackIcon, ExportIcon } from '@/components/icons'
-import { Button } from '@/ui'
+import { BackIcon, ExportIcon, BroadcastIcon } from '@/components/icons'
+import { Button, cn } from '@/ui'
 
 export interface EditorHeaderProps {
   title: string
   onBack: () => void
   onExport: () => void
   exportDisabled?: boolean
+  /** Live program output (realtime stream sink) state + toggle. */
+  liveActive?: boolean
+  onToggleLive?: () => void
 }
 
 /**
@@ -19,7 +22,9 @@ export default function EditorHeader({
   title,
   onBack,
   onExport,
-  exportDisabled = false
+  exportDisabled = false,
+  liveActive = false,
+  onToggleLive
 }: EditorHeaderProps): React.JSX.Element {
   return (
     <Titlebar>
@@ -43,6 +48,22 @@ export default function EditorHeader({
       </div>
 
       <div className="flex min-w-0 flex-1 items-center justify-end gap-1.5">
+        {onToggleLive && (
+          <Button
+            variant="secondary"
+            size="sm"
+            className={cn(
+              'no-drag h-7 gap-1.5 rounded-lg px-2.5 py-0 text-[11px]',
+              liveActive && 'bg-danger/20 text-danger hover:not-disabled:bg-danger/30'
+            )}
+            onClick={onToggleLive}
+            title={liveActive ? 'Stop the live program output' : 'Start a live program output stream'}
+            aria-pressed={liveActive}
+          >
+            <BroadcastIcon size={13} />
+            {liveActive ? 'Live' : 'Go live'}
+          </Button>
+        )}
         <Button
           variant="secondary"
           size="sm"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject, type RefObject } from 'react'
-import type { SourceCrop, TrackDoc } from '@shared/types'
+import type { LoadedAsset, SourceCrop, TrackDoc } from '@shared/types'
 import { fillBackground } from '@/engine/backgrounds'
 import {
   drawOverlays,
@@ -10,6 +10,7 @@ import {
 } from '@/engine/compositor'
 import { normalizeSourceCrop } from '@/engine/crop'
 import { computeCardLayout } from '@/engine/layout'
+import { overlayDraw, overlayMediaAsset, type MediaFrame } from '@/engine/overlaySources'
 import type { Sequence } from '@/engine/sequence'
 import { gridCellPx, type SnapGuide } from '@/engine/snap'
 import type { StyleSettings } from '@/engine/types'
@@ -87,6 +88,10 @@ export interface PlaybackEngineDeps {
   gridEnabledRef?: RefObject<boolean>
   /** Active alignment guides to draw during a drag (editor-only). */
   snapGuidesRef?: RefObject<SnapGuide[]>
+  /** Live program-output canvas: when active, every frame is ALSO composited
+   * clean (no selection/grid/crop chrome) into this canvas for captureStream. */
+  liveProgramCanvasRef?: RefObject<HTMLCanvasElement | null>
+  liveActiveRef?: RefObject<boolean>
 }
 
 export interface PlaybackEngine {
@@ -127,7 +132,9 @@ export function usePlaybackEngine({
   screenCropModeRef,
   screenCropDraftRef,
   gridEnabledRef,
-  snapGuidesRef
+  snapGuidesRef,
+  liveProgramCanvasRef,
+  liveActiveRef
 }: PlaybackEngineDeps): PlaybackEngine {
   const [playing, setPlaying] = useState(false)
   const playingRef = useRef(false)
@@ -274,68 +281,69 @@ export function usePlaybackEngine({
   // wall clock for images), hop across clip boundaries, and draw dirty frames.
   useEffect(() => {
     let raf = 0
-    const drawFrame = (ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement): void => {
+    /**
+     * Composite the scene at the playhead into any canvas. `chrome` selects the
+     * editor pass (selection outlines, crop editor, grid/guides); the clean
+     * pass is what export parity and the live program output see.
+     */
+    const composeScene = (
+      ctx: CanvasRenderingContext2D,
+      canvasWidth: number,
+      canvasHeight: number,
+      chrome: boolean
+    ): void => {
       const t = clamp(timeRef.current, 0, sequence.durationSec)
       const hit = sequence.mainHidden ? null : sequence.clipAt(t)
       const pooled = hit ? pool.get(hit.clip.asset.id) : undefined
       const ready = hit ? pool.readyIds.has(hit.clip.asset.id) : false
       const source = ready ? (pooled?.video ?? pooled?.image) : undefined
 
-      // Overlay-track clips active at t (kept seeked while paused).
+      // Overlay-track clips active at t (kept seeked while paused). The media
+      // pool resolves frames; the per-medium draw mapping lives in overlayDraw.
       const overlayDraws: OverlayDraw[] = []
       const theme = getComputedStyle(document.documentElement)
       const selectionColor = theme.getPropertyValue('--color-fg').trim() || '#f2f2ec'
       const selectionHandleOutline = theme.getPropertyValue('--color-bg').trim() || '#0a0a09'
-      for (const { overlay, sourceT } of sequence.overlaysAt(t)) {
-        const selected = selectedClipIdsRef.current?.includes(overlay.doc.id) ?? false
-        if (overlay.text) {
-          overlayDraws.push({
-            kind: 'text',
-            text: overlay.text,
-            ...overlay.transform,
-            selected,
-            selectionColor,
-            selectionHandleOutline
-          })
-          continue
-        }
-        if (!overlay.asset) continue
-        const oPooled = pool.get(overlay.asset.id)
-        if (!oPooled || !pool.readyIds.has(overlay.asset.id)) continue
-        const oSource = oPooled.video ?? oPooled.image
-        if (!oSource) continue
-        if (oPooled.video && !playingRef.current && Math.abs(oPooled.video.currentTime - sourceT) > 0.1) {
+      const pooledFrame = (asset: LoadedAsset, sourceT: number): MediaFrame | null => {
+        const pooledAsset = pool.get(asset.id)
+        if (!pooledAsset || !pool.readyIds.has(asset.id)) return null
+        const frameSource = pooledAsset.video ?? pooledAsset.image
+        if (!frameSource) return null
+        if (pooledAsset.video && !playingRef.current && Math.abs(pooledAsset.video.currentTime - sourceT) > 0.1) {
           try {
-            oPooled.video.currentTime = sourceT
+            pooledAsset.video.currentTime = sourceT
           } catch {
             // Not seekable yet.
           }
         }
-        overlayDraws.push({
-          source: oSource,
-          sourceWidth: overlay.asset.width,
-          sourceHeight: overlay.asset.height,
-          ...overlay.transform,
-          selected,
-          cropEditing: overlay.doc.id === cropModeClipIdRef.current,
-          selectionColor,
-          selectionHandleOutline
-        })
+        return { source: frameSource, width: asset.width, height: asset.height }
+      }
+      for (const { overlay, sourceT } of sequence.overlaysAt(t)) {
+        const mediaAsset = overlayMediaAsset(overlay)
+        const draw = overlayDraw(
+          overlay,
+          mediaAsset ? pooledFrame(mediaAsset, sourceT) : null,
+          chrome
+            ? {
+                selected: selectedClipIdsRef.current?.includes(overlay.doc.id) ?? false,
+                cropEditing: overlay.doc.id === cropModeClipIdRef.current,
+                selectionColor,
+                selectionHandleOutline
+              }
+            : undefined
+        )
+        if (draw) overlayDraws.push(draw)
       }
 
       if (!hit || !source) {
-        fillBackground(ctx, canvas.width, canvas.height, styleRef.current.background)
-        drawOverlays(ctx, overlayDraws, canvas.width, canvas.height)
-        drawGridAndGuides(
-          ctx,
-          canvas.width,
-          canvas.height,
-          gridEnabledRef?.current ?? false,
-          snapGuidesRef?.current ?? []
-        )
+        fillBackground(ctx, canvasWidth, canvasHeight, styleRef.current.background)
+        drawOverlays(ctx, overlayDraws, canvasWidth, canvasHeight)
+        if (chrome) {
+          drawGridAndGuides(ctx, canvasWidth, canvasHeight, gridEnabledRef?.current ?? false, snapGuidesRef?.current ?? [])
+        }
         return
       }
-      if (screenCropModeRef.current) {
+      if (chrome && screenCropModeRef.current) {
         const crop = normalizeSourceCrop(screenCropDraftRef.current ?? styleRef.current.crop)
         const cropEditorStyle = { ...styleRef.current, crop: undefined }
         const cropEditorFrame = {
@@ -349,28 +357,20 @@ export function usePlaybackEngine({
           source,
           cropEditorFrame,
           cropEditorStyle,
-          canvas.width,
-          canvas.height,
+          canvasWidth,
+          canvasHeight,
           hit.clip.asset.width,
           hit.clip.asset.height
         )
         const layout = computeCardLayout({
           style: cropEditorStyle,
           camera: cropEditorFrame.camera,
-          canvasWidth: canvas.width,
-          canvasHeight: canvas.height,
+          canvasWidth,
+          canvasHeight,
           videoWidth: hit.clip.asset.width,
           videoHeight: hit.clip.asset.height
         })
-        drawSourceCropEditor(
-          ctx,
-          layout,
-          crop,
-          canvas.width,
-          canvas.height,
-          selectionColor,
-          selectionHandleOutline
-        )
+        drawSourceCropEditor(ctx, layout, crop, canvasWidth, canvasHeight, selectionColor, selectionHandleOutline)
         return
       }
       let webcam: WebcamOverlay | null = null
@@ -392,20 +392,26 @@ export function usePlaybackEngine({
         source,
         sequence.evaluate(t),
         styleRef.current,
-        canvas.width,
-        canvas.height,
+        canvasWidth,
+        canvasHeight,
         hit.clip.asset.width,
         hit.clip.asset.height,
         webcam,
         overlayDraws
       )
-      drawGridAndGuides(
-        ctx,
-        canvas.width,
-        canvas.height,
-        gridEnabledRef?.current ?? false,
-        snapGuidesRef?.current ?? []
-      )
+      if (chrome) {
+        drawGridAndGuides(ctx, canvasWidth, canvasHeight, gridEnabledRef?.current ?? false, snapGuidesRef?.current ?? [])
+      }
+    }
+
+    /** Editor preview (with chrome) plus, when live, the clean program frame. */
+    const drawFrame = (ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement): void => {
+      composeScene(ctx, canvas.width, canvas.height, true)
+      const program = liveProgramCanvasRef?.current
+      if (liveActiveRef?.current && program) {
+        const programCtx = program.getContext('2d')
+        if (programCtx) composeScene(programCtx, program.width, program.height, false)
+      }
     }
 
     const loop = (): void => {

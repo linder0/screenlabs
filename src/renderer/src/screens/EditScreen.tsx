@@ -60,6 +60,8 @@ import {
 import { probeAsset } from './editor/probeAsset'
 import { useCanvasInteractions } from './editor/useCanvasInteractions'
 import { useClipClipboard } from './editor/useClipClipboard'
+import LiveMonitor from './editor/LiveMonitor'
+import { useLiveOutput } from './editor/useLiveOutput'
 import { useVoiceover, type VoiceoverCapture } from './editor/useVoiceover'
 import { useEditorHotkeys } from './editor/useEditorHotkeys'
 import { usePanelLayout } from './editor/usePanelLayout'
@@ -255,6 +257,27 @@ export default function EditScreen({
 
   useEffect(() => () => window.notch.update(null), [])
 
+  // --- Output geometry ---------------------------------------------------------
+
+  const firstAsset = sequence.clips[0]?.asset
+  const exportOutput = useMemo(
+    () => outputDimensions(style.aspect, firstAsset?.width || 1920, firstAsset?.height || 1080, style.crop),
+    [style.aspect, style.crop, firstAsset]
+  )
+  const output = useMemo(
+    () =>
+      screenCropMode
+        ? outputDimensions(style.aspect, firstAsset?.width || 1920, firstAsset?.height || 1080)
+        : exportOutput,
+    [screenCropMode, style.aspect, firstAsset, exportOutput]
+  )
+
+  // --- Live program output ------------------------------------------------------
+  // A clean (chrome-free) frame is composited into the live program canvas each
+  // draw; captureStream turns it into the realtime sink livestream outputs
+  // consume. The floating LiveMonitor plays it back for verification.
+  const live = useLiveOutput(exportOutput.width, exportOutput.height)
+
   // --- Playback --------------------------------------------------------------
   // The clock, audio routing, and rAF render loop live in usePlaybackEngine;
   // the frame compositor reads preview state (selection, crop) via the refs
@@ -285,7 +308,9 @@ export default function EditScreen({
     screenCropModeRef,
     screenCropDraftRef,
     gridEnabledRef,
-    snapGuidesRef
+    snapGuidesRef,
+    liveProgramCanvasRef: live.programCanvasRef,
+    liveActiveRef: live.liveActiveRef
   })
 
   // --- Zoom editing (global time <-> per-clip source time) --------------------
@@ -787,19 +812,6 @@ export default function EditScreen({
 
   // --- Export --------------------------------------------------------------------
 
-  const firstAsset = sequence.clips[0]?.asset
-  const exportOutput = useMemo(
-    () => outputDimensions(style.aspect, firstAsset?.width || 1920, firstAsset?.height || 1080, style.crop),
-    [style.aspect, style.crop, firstAsset]
-  )
-  const output = useMemo(
-    () =>
-      screenCropMode
-        ? outputDimensions(style.aspect, firstAsset?.width || 1920, firstAsset?.height || 1080)
-        : exportOutput,
-    [screenCropMode, style.aspect, firstAsset, exportOutput]
-  )
-
   const startExport = async (): Promise<void> => {
     setPlayingBoth(false)
     syncToTime(timeRef.current, false)
@@ -991,8 +1003,15 @@ export default function EditScreen({
         onBack={onBack}
         onExport={() => void startExport()}
         exportDisabled={exportState.phase === 'running' || !mediaReady || sequence.durationSec <= 0}
+        liveActive={live.active}
+        onToggleLive={() => {
+          live.toggle()
+          // First program frame: force a compose even while paused/idle.
+          dirtyRef.current = true
+        }}
       />
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {live.stream && <LiveMonitor stream={live.stream} onClose={live.stop} />}
         <div
           className="grid min-h-0 flex-1 overflow-hidden"
           style={{
