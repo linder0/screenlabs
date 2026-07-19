@@ -8,10 +8,9 @@ import type {
   ProjectMeta,
   RecordingMeta,
   SourceCrop,
-  TrackDoc,
-  ZoomRegionDoc
+  TrackDoc
 } from '@shared/types'
-import { segmentsToRegions, zoomLevelForIntensity } from '@/engine/camera'
+import { segmentsToRegions } from '@/engine/camera'
 import { isFullSourceCrop } from '@/engine/crop'
 import {
   clipDuration,
@@ -30,7 +29,7 @@ import {
   type AssetAnalysis,
   type Sequence
 } from '@/engine/sequence'
-import { outputDimensions, styleFromDoc, type StyleSettings, type ZoomRegion } from '@/engine/types'
+import { outputDimensions, styleFromDoc, type StyleSettings } from '@/engine/types'
 import { pathsFromFileList } from '@/util/files'
 import { useAi, type AiOp } from '@/util/useAi'
 import { useHistory } from '@/util/useHistory'
@@ -59,16 +58,15 @@ import {
   mainOf,
   newClipId,
   newTrackId,
-  parseZoomGid,
   toRef,
   toTimelineTracks,
-  zoomGid,
   type EditorDoc,
   type ExportState
 } from './editor/model'
 import { useCanvasInteractions } from './editor/useCanvasInteractions'
 import { usePanelLayout } from './editor/usePanelLayout'
 import { usePlaybackEngine } from './editor/usePlaybackEngine'
+import { useZoomEditing } from './editor/useZoomEditing'
 
 export default function EditScreen({
   project,
@@ -282,89 +280,14 @@ export default function EditScreen({
 
   // --- Zoom editing (global time <-> per-clip source time) --------------------
 
-  const globalZooms = useMemo<ZoomRegion[]>(
-    () =>
-      sequence.clips.flatMap((rt) =>
-        rt.doc.zooms
-          .filter((z) => z.end > rt.doc.inSec && z.start < rt.doc.outSec)
-          .map((z) => ({
-            id: zoomGid(rt.doc.id, z.id),
-            start: rt.offsetSec + Math.max(0, z.start - rt.doc.inSec),
-            end: rt.offsetSec + Math.min(rt.durationSec, z.end - rt.doc.inSec),
-            zoom: z.zoom,
-            cx: z.cx,
-            cy: z.cy,
-            auto: z.auto
-          }))
-      ),
-    [sequence]
-  )
-  const globalZoomsRef = useRef(globalZooms)
-  globalZoomsRef.current = globalZooms
-
-  const updateZoom = useCallback(
-    (g: string, patch: Partial<ZoomRegion>): void => {
-      const [clipId, zoomId] = parseZoomGid(g)
-      const rt = sequenceRef.current.clipById(clipId)
-      if (!rt) return
-      const src: Partial<ZoomRegionDoc> = {}
-      if (patch.zoom != null) src.zoom = patch.zoom
-      if (patch.cx != null) src.cx = patch.cx
-      if (patch.cy != null) src.cy = patch.cy
-      if (patch.start != null) src.start = Math.max(0, rt.doc.inSec + (patch.start - rt.offsetSec))
-      if (patch.end != null) src.end = Math.min(rt.doc.outSec, rt.doc.inSec + (patch.end - rt.offsetSec))
-      updateClips((cs) =>
-        cs.map((c) =>
-          c.id === clipId ? { ...c, zooms: c.zooms.map((z) => (z.id === zoomId ? { ...z, ...src } : z)) } : c
-        )
-      )
-    },
-    [updateClips]
-  )
-
-  const addZoom = useCallback(
-    (globalStart: number): void => {
-      const hit = sequenceRef.current.clipAt(globalStart)
-      if (!hit) return
-      const dur = Math.min(2, Math.max(0.6, hit.clip.durationSec * 0.3))
-      const start = hit.sourceT
-      const end = Math.min(hit.clip.doc.outSec, start + dur)
-      if (end - start < 0.2) return
-      const id = `manual-${Date.now()}`
-      const zoom = zoomLevelForIntensity(styleRef.current.zoomIntensity)
-      updateClips((cs) =>
-        cs.map((c) =>
-          c.id === hit.clip.doc.id
-            ? { ...c, zooms: [...c.zooms, { id, start, end, zoom, cx: 0.5, cy: 0.5, auto: false }] }
-            : c
-        )
-      )
-      setSelectedZoomId(zoomGid(hit.clip.doc.id, id))
-    },
-    [updateClips]
-  )
-
-  const removeZoom = useCallback(
-    (g: string): void => {
-      const [clipId, zoomId] = parseZoomGid(g)
-      updateClips((cs) =>
-        cs.map((c) => (c.id === clipId ? { ...c, zooms: c.zooms.filter((z) => z.id !== zoomId) } : c))
-      )
-      setSelectedZoomId((cur) => (cur === g ? null : cur))
-    },
-    [updateClips]
-  )
-
-  const redetectZooms = useCallback((): void => {
-    updateClips((cs) =>
-      cs.map((c) => {
-        const analysis = analyses.get(c.assetId)
-        if (!analysis) return c
-        return { ...c, zooms: segmentsToRegions(analysis.segments, styleRef.current.zoomIntensity) }
-      })
-    )
-    setSelectedZoomId(null)
-  }, [updateClips, analyses])
+  const { globalZooms, globalZoomsRef, updateZoom, addZoom, removeZoom, redetectZooms } = useZoomEditing({
+    sequence,
+    sequenceRef,
+    styleRef,
+    analyses,
+    updateClips,
+    setSelectedZoomId
+  })
 
   // --- Clip editing -----------------------------------------------------------
 
