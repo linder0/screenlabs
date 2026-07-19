@@ -2,7 +2,7 @@ import { ASPECTS, type AspectId } from '@/engine/types'
 import { AspectIcon, ChevronDownIcon, CropIcon, EyeIcon, FilmIcon, MaskIcon } from '@/components/icons'
 import { Button, Menu, MenuItem, SegmentButton, SegmentGroup } from '@/ui'
 
-const PT_BTN = 'gap-[7px] rounded-[9px] px-3 py-[7px]'
+const PT_BTN = 'h-7 gap-1.5 rounded-lg px-2.5 py-0 text-[11px]'
 
 interface PreviewToolbarProps {
   mode: 'project' | 'file'
@@ -71,9 +71,9 @@ export default function PreviewToolbar({
           <Menu
             trigger={({ toggle }) => (
               <Button size="sm" className={PT_BTN} onClick={toggle} title="Output aspect ratio">
-                <AspectIcon />
+                <AspectIcon size={13} />
                 <span>{labelFor(aspect)}</span>
-                <ChevronDownIcon />
+                <ChevronDownIcon size={12} />
               </Button>
             )}
           >
@@ -92,7 +92,7 @@ export default function PreviewToolbar({
             title={cropActive ? 'Finish cropping' : 'Crop the screen recording'}
             aria-pressed={cropActive}
           >
-            <CropIcon />
+            <CropIcon size={13} />
             <span>{cropActive ? 'Done' : 'Crop'}</span>
           </Button>
           {cropActive && cropApplied && (
@@ -101,7 +101,7 @@ export default function PreviewToolbar({
             </Button>
           )}
           <Button size="sm" className={PT_BTN} disabled title="Mask (coming soon)">
-            <MaskIcon />
+            <MaskIcon size={13} />
             <span>Mask</span>
           </Button>
         </>

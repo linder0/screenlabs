@@ -239,6 +239,43 @@ export const ImageIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
 export const PlusIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
   svg(size, <path d="M12 5v14M5 12h14" />, { strokeLinecap: 'round' })
 
+export const MinusIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(size, <path d="M5 12h14" />, { strokeLinecap: 'round' })
+
+/* Timeline zoom icons: magnifier with minus / plus / fit-brackets. */
+export const ZoomOutIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="M15.5 15.5 21 21M8 10.5h5" strokeLinecap="round" />
+    </>
+  )
+
+export const ZoomInIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="M15.5 15.5 21 21M8 10.5h5M10.5 8v5" strokeLinecap="round" />
+    </>
+  )
+
+export const ZoomFitIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(
+    size,
+    <>
+      <circle cx="10.5" cy="10.5" r="6.5" />
+      <path d="M15.5 15.5 21 21M8.5 8.5v4M12.5 8.5v4" strokeLinecap="round" />
+    </>
+  )
+
+export const FitIcon = ({ size = 16 }: IconProps): React.JSX.Element =>
+  svg(size, <path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4" />, {
+    strokeLinecap: 'round',
+    strokeLinejoin: 'round'
+  })
+
 export const EyeIcon = ({ size = 14 }: IconProps): React.JSX.Element =>
   svg(
     size,

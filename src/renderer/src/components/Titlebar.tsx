@@ -30,7 +30,7 @@ export default function Titlebar({
 
   return (
     <div
-      className={`relative flex h-14 flex-shrink-0 items-center gap-editor-gap border-b border-border pr-editor-edge drag [&_button]:[-webkit-app-region:no-drag] ${
+      className={`relative flex h-12 flex-shrink-0 items-center gap-editor-gap border-b border-border pr-editor-edge drag [&_button]:[-webkit-app-region:no-drag] ${
         isFullscreen ? 'pl-editor-edge' : 'pl-[84px]'
       }`}
     >

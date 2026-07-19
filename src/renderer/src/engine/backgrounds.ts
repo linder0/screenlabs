@@ -1,21 +1,41 @@
 export interface BackgroundPreset {
   id: string
   label: string
-  /** CSS-compatible color stops, rendered as a diagonal gradient. */
-  stops: string[]
+  /** Solid CSS color. */
+  color: string
 }
 
+/**
+ * Curated solid-color palette. A background id is either a preset id or a raw
+ * hex color ("#1a2b3c") picked with the custom swatch.
+ */
 export const BACKGROUNDS: BackgroundPreset[] = [
-  { id: 'indigo', label: 'Indigo', stops: ['#3b2f80', '#7048c9', '#c86dd7'] },
-  { id: 'sunset', label: 'Sunset', stops: ['#ff512f', '#dd2476', '#5b247a'] },
-  { id: 'ocean', label: 'Ocean', stops: ['#0f2027', '#2c5364', '#43cea2'] },
-  { id: 'peach', label: 'Peach', stops: ['#ffd194', '#ff8a80', '#d76d77'] },
-  { id: 'forest', label: 'Forest', stops: ['#134e5e', '#71b280', '#c9e4a5'] },
-  { id: 'slate', label: 'Slate', stops: ['#1f1c2c', '#3a3d5c', '#928dab'] },
-  { id: 'mono', label: 'Mono', stops: ['#16161a', '#232329', '#2e2e38'] }
+  { id: 'ink', label: 'Ink', color: '#0d0d11' },
+  { id: 'graphite', label: 'Graphite', color: '#1e1e24' },
+  { id: 'slate', label: 'Slate', color: '#2e3340' },
+  { id: 'stone', label: 'Stone', color: '#6b6f76' },
+  { id: 'fog', label: 'Fog', color: '#c9ccd1' },
+  { id: 'snow', label: 'Snow', color: '#f4f4f6' },
+  { id: 'indigo', label: 'Indigo', color: '#4f46e5' },
+  { id: 'violet', label: 'Violet', color: '#7c3aed' },
+  { id: 'ocean', label: 'Ocean', color: '#2563eb' },
+  { id: 'sky', label: 'Sky', color: '#38bdf8' },
+  { id: 'teal', label: 'Teal', color: '#14b8a6' },
+  { id: 'forest', label: 'Forest', color: '#15803d' },
+  { id: 'lime', label: 'Lime', color: '#84cc16' },
+  { id: 'amber', label: 'Amber', color: '#f59e0b' },
+  { id: 'sunset', label: 'Sunset', color: '#f97316' },
+  { id: 'peach', label: 'Peach', color: '#fda474' },
+  { id: 'crimson', label: 'Crimson', color: '#dc2626' },
+  { id: 'pink', label: 'Pink', color: '#ec4899' }
 ]
 
+function isRawColor(id: string): boolean {
+  return id.startsWith('#')
+}
+
 export function getBackground(id: string): BackgroundPreset {
+  if (isRawColor(id)) return { id, label: 'Custom', color: id }
   return BACKGROUNDS.find((b) => b.id === id) ?? BACKGROUNDS[0]
 }
 
@@ -25,17 +45,11 @@ export function fillBackground(
   height: number,
   presetId: string
 ): void {
-  const preset = getBackground(presetId)
-  const gradient = ctx.createLinearGradient(0, 0, width, height)
-  preset.stops.forEach((stop, i) => {
-    gradient.addColorStop(i / (preset.stops.length - 1), stop)
-  })
-  ctx.fillStyle = gradient
+  ctx.fillStyle = getBackground(presetId).color
   ctx.fillRect(0, 0, width, height)
 }
 
-/** CSS gradient string for preset swatches in the UI. */
+/** CSS color string for swatches in the UI. */
 export function backgroundCss(presetId: string): string {
-  const preset = getBackground(presetId)
-  return `linear-gradient(135deg, ${preset.stops.join(', ')})`
+  return getBackground(presetId).color
 }

@@ -18,7 +18,7 @@ export function SectionHeading({
   children: React.ReactNode
   className?: string
 }): React.JSX.Element {
-  return <h4 className={cn('mb-3 text-[11px] tracking-[0.08em] text-fg-dim uppercase', className)}>{children}</h4>
+  return <h4 className={cn('mb-2 text-[10px] tracking-[0.08em] text-fg-dim uppercase', className)}>{children}</h4>
 }
 
 /** A caption paragraph, spaced below the preceding control. */
@@ -40,12 +40,12 @@ export function FieldLabel({
   children: React.ReactNode
   className?: string
 }): React.JSX.Element {
-  return <label className={cn('mb-1.5 block text-[13px] text-fg', className)}>{children}</label>
+  return <label className={cn('mb-1 block text-[12px] text-fg', className)}>{children}</label>
 }
 
 /** A block separated from the content above it by a top divider. */
 export function Divider({ children }: { children: React.ReactNode }): React.JSX.Element {
-  return <div className="mt-5 border-t border-border pt-4">{children}</div>
+  return <div className="mt-4 border-t border-border pt-3">{children}</div>
 }
 
 export type ChoiceOption<T extends string> = T | { id: T; label: string }
@@ -75,7 +75,7 @@ export function ChoiceGroup<T extends string>({
             type="button"
             onClick={() => onChange(id)}
             className={cn(
-              'cursor-pointer rounded-lg border border-transparent bg-panel-2 px-2 py-2 text-[12px] text-fg-dim transition-colors hover:text-fg',
+              'cursor-pointer rounded-md border border-transparent bg-panel-2 px-2 py-1.5 text-[11px] text-fg-dim transition-colors hover:text-fg',
               value === id && 'border-accent text-fg'
             )}
           >
@@ -104,7 +104,7 @@ export function ToggleRow({
   return (
     <div className={cn('flex items-start justify-between gap-4', className)}>
       <div className="min-w-0">
-        <div className="text-[13px] text-fg">{label}</div>
+        <div className="text-[12px] text-fg">{label}</div>
         {desc != null && <p className={cn('mt-1', NOTE)}>{desc}</p>}
       </div>
       <Toggle on={on} onChange={onChange} />

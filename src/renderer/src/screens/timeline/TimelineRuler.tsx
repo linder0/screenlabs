@@ -35,7 +35,7 @@ export default function TimelineRuler({ duration, pxPerSec, onScrub }: TimelineR
 
   return (
     <div
-      className="relative h-[22px] cursor-pointer border-b border-white/[0.06] bg-bg/35 select-none"
+      className="relative h-[22px] cursor-pointer border-b border-white/[0.06] bg-bg select-none"
       onPointerDown={beginScrub}
     >
       {ticks.map((t) => {

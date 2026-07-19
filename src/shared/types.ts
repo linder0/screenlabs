@@ -38,6 +38,10 @@ export interface MouseButtonEvent {
 export interface KeyEvent {
   type: 'key'
   t: number
+  /** macOS virtual key code; absent in recordings made before keystroke capture. */
+  code?: number
+  /** Modifier bitmask: 1 = cmd, 2 = shift, 4 = option, 8 = ctrl. */
+  mods?: number
 }
 
 export interface ScrollEvent {
@@ -135,10 +139,13 @@ export interface RecordingInfo {
 
 export type AssetKind = 'recording' | 'video' | 'image'
 
-/** A user-created, virtual folder in the project's media bin. */
+/** A user-created, virtual folder in the project's media bin. Folders can nest:
+ * `parentId` points at the containing folder (omitted/unknown means top level). */
 export interface MediaFolder {
   id: string
   name: string
+  /** Parent folder id for nesting. Omitted or dangling means a root-level folder. */
+  parentId?: string
 }
 
 /** Persisted asset reference inside project.json. */
@@ -332,6 +339,12 @@ export interface NotchApi {
    * shadows can bleed into the window without blocking clicks (and drags
    * still land, which forwarded mousemove hit-testing can't detect). */
   setUiRects(rects: Rect[]): void
+  /** Notch window: directly set whether the window captures the mouse. Driven by
+   * a live `elementFromPoint` hit-test on every forwarded mousemove — instant
+   * and never stale, so it fixes both "can't click behind the invisible pane"
+   * and "can't click in the pane". The rect-based cursor poll stays as the
+   * fallback for native file drags (which don't deliver mousemove). */
+  setInteractive(interactive: boolean): void
   /** Notch window: read the current project snapshot on mount. */
   getProject(): Promise<NotchProject | null>
   /** Notch window: subscribe to project snapshot changes. */
@@ -344,6 +357,11 @@ export interface NotchApi {
   openProject(folder: string): void
   /** Notch window: bring the editor forward on its home screen. */
   showHome(): void
+  /** Notch window: tell the main process the user is interacting with the notch
+   * (e.g. pressed the pill). Clicking the pill can make the app frontmost, which
+   * would otherwise surface the editor via the activation handler — this lets the
+   * main process suppress that so the pill only opens its dropdown. */
+  notifyInteraction(): void
   /** Notch window: import dropped files into the current project's editor. */
   importFiles(paths: string[]): void
 }

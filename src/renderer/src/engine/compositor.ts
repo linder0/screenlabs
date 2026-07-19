@@ -128,6 +128,50 @@ export function drawScene(
   if (webcam && style.webcamEnabled) {
     drawWebcamBubble(ctx, webcam, style, canvasWidth, canvasHeight)
   }
+
+  if (style.showKeystrokes && frame.keystrokes && frame.keystrokes.alpha > 0.01) {
+    drawKeystrokePill(ctx, frame.keystrokes.label, frame.keystrokes.alpha, canvasWidth, canvasHeight)
+  }
+}
+
+/** Bottom-center keystroke pill ("⌘⇧K" / recent typing), Screen Studio style. */
+function drawKeystrokePill(
+  ctx: CanvasRenderingContext2D,
+  label: string,
+  alpha: number,
+  canvasWidth: number,
+  canvasHeight: number
+): void {
+  const refScale = canvasHeight / 1080
+  const fontPx = 34 * refScale
+  ctx.save()
+  ctx.globalAlpha = alpha
+  ctx.font = `600 ${fontPx}px -apple-system, 'SF Pro Display', 'Helvetica Neue', system-ui, sans-serif`
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+
+  const textW = ctx.measureText(label).width
+  const padX = 26 * refScale
+  const pillH = 62 * refScale
+  const pillW = Math.max(pillH, textW + padX * 2)
+  const cx = canvasWidth / 2
+  const cy = canvasHeight - 36 * refScale - pillH / 2
+
+  const pill = new Path2D()
+  pill.roundRect(cx - pillW / 2, cy - pillH / 2, pillW, pillH, pillH / 2)
+  ctx.shadowColor = 'rgba(0,0,0,0.35)'
+  ctx.shadowBlur = 24 * refScale
+  ctx.shadowOffsetY = 8 * refScale
+  ctx.fillStyle = 'rgba(18, 18, 23, 0.78)'
+  ctx.fill(pill)
+  ctx.shadowColor = 'transparent'
+  ctx.strokeStyle = 'rgba(255,255,255,0.14)'
+  ctx.lineWidth = Math.max(1, 1.5 * refScale)
+  ctx.stroke(pill)
+
+  ctx.fillStyle = 'rgba(255,255,255,0.96)'
+  ctx.fillText(label, cx, cy + fontPx * 0.04)
+  ctx.restore()
 }
 
 function sourcePointInCrop(crop: SourceCrop, x: number, y: number): boolean {

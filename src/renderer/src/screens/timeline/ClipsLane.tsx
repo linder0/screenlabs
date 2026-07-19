@@ -57,9 +57,9 @@ interface ClipsLaneProps {
   ready: boolean
   locked?: boolean
   hidden?: boolean
-  selectedId: string | null
-  onSelect: (id: string | null) => void
-  onSeek: (t: number) => void
+  selectedIds: string[]
+  /** Select a clip; `additive` (shift/⌘-click) toggles it within the selection. */
+  onSelect: (id: string, additive?: boolean) => void
   /** Commit a clip's intended global start; the track resolves ripple vs free layout. */
   onMove: (trackId: string, id: string, offsetSec: number) => void
   /** Absolute new source-time value for a trim edge. */
@@ -83,9 +83,8 @@ export default function ClipsLane({
   ready,
   locked = false,
   hidden = false,
-  selectedId,
+  selectedIds,
   onSelect,
-  onSeek,
   onMove,
   onTrim,
   onDropAsset,
@@ -104,17 +103,14 @@ export default function ClipsLane({
       ref={laneRef}
       data-track-id={trackId}
       data-track-layout={layout}
+      // Empty lane area participates in the timeline-level marquee selection
+      // (click-to-seek and deselect live there too, on pointerup).
+      data-marquee=""
       className={cn(
         'relative w-full overflow-hidden rounded-md border border-white/[0.07] bg-panel/70 shadow-[0_1px_2px_rgba(0,0,0,0.25),inset_0_1px_0_rgba(255,255,255,0.02)]',
         appearance === 'full' ? 'h-14' : 'h-10',
         hidden && 'opacity-45'
       )}
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget) {
-          onSelect(null)
-          onSeek(timeAtClientX(e.clientX))
-        }
-      }}
       onDragOver={(e) => {
         if (!locked && e.dataTransfer.types.includes(ASSET_DRAG_TYPE)) e.preventDefault()
       }}
@@ -136,7 +132,7 @@ export default function ClipsLane({
           pxPerSec={pxPerSec}
           ready={ready}
           locked={locked}
-          selected={clip.id === selectedId}
+          selected={selectedIds.includes(clip.id)}
           onSelect={onSelect}
           onMove={onMove}
           onTrim={onTrim}
@@ -176,7 +172,7 @@ function ClipBlock({
   ready: boolean
   locked: boolean
   selected: boolean
-  onSelect: (id: string | null) => void
+  onSelect: (id: string, additive?: boolean) => void
   onMove: (trackId: string, id: string, offsetSec: number) => void
   onTrim: (trackId: string, id: string, edge: 'in' | 'out', value: number) => void
   cross?: CrossTrackDrag
@@ -209,7 +205,7 @@ function ClipBlock({
   const beginMove = (e: React.PointerEvent): void => {
     if (e.button !== 0) return
     e.stopPropagation()
-    onSelect(clip.id)
+    onSelect(clip.id, e.shiftKey || e.metaKey)
     if (locked) return
     const startX = e.clientX
     let moved = false

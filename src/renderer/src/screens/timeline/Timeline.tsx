@@ -31,12 +31,19 @@ export interface TimelineProps {
   /** Horizontal timeline zoom (1 = fit). Owned by the parent so the control can
    * live in the transport bar. */
   zoom: number
+  /** Set the zoom (used by trackpad pinch-to-zoom on the strip). */
+  onZoomChange: (zoom: number) => void
+  minZoom: number
+  maxZoom: number
   /** Preview media has loaded; gates filmstrip decoding to avoid contention. */
   ready: boolean
   /** Overlay tracks first (top), then the main track. */
   tracks: TimelineTrack[]
-  selectedClipId: string | null
-  onSelectClip: (id: string | null) => void
+  selectedClipIds: string[]
+  /** Select a clip; `additive` (shift/⌘-click) toggles it within the selection. */
+  onSelectClip: (id: string, additive?: boolean) => void
+  /** Replace the whole clip selection (marquee drag / empty-strip click). */
+  onSelectClips: (ids: string[]) => void
   // Media-track editing. Every lane reports the same time-based intents.
   onMoveClip: (trackId: string, id: string, offsetSec: number) => void
   onTrimClip: (trackId: string, id: string, edge: 'in' | 'out', value: number) => void
@@ -73,10 +80,14 @@ export default function Timeline({
   playing,
   onSeek,
   zoom,
+  onZoomChange,
+  minZoom,
+  maxZoom,
   ready,
   tracks,
-  selectedClipId,
+  selectedClipIds,
   onSelectClip,
+  onSelectClips,
   onMoveClip,
   onTrimClip,
   onDropAsset,
@@ -93,6 +104,7 @@ export default function Timeline({
   onRemoveZoom
 }: TimelineProps): React.JSX.Element {
   const scrollRef = useRef<HTMLDivElement>(null)
+  const gutterRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const [viewWidth, setViewWidth] = useState(0)
   // Hovered time on the strip: drawn as a faint ghost playhead under the cursor.
@@ -104,6 +116,8 @@ export default function Timeline({
   const [draggedTrackId, setDraggedTrackId] = useState<string | null>(null)
   const [overlaysCollapsed, setOverlaysCollapsed] = useState(false)
   const [platformCollapsed, setPlatformCollapsed] = useState(false)
+  // Marquee selection: drag rectangle in content-local pixels while active.
+  const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const [trackDrop, setTrackDrop] = useState<{
     targetId: string
     position: 'before' | 'after'
@@ -217,6 +231,80 @@ export default function Timeline({
     [pxPerSec, duration, onSeek]
   )
 
+  // Marquee selection: dragging from empty strip area (surfaces tagged with
+  // data-marquee) draws a rectangle and selects every clip it touches. A plain
+  // click (no movement) keeps the old behavior: deselect and seek. Clip blocks
+  // and zoom regions stop propagation, so they never reach this handler.
+  const beginMarquee = (e: React.PointerEvent): void => {
+    if (e.button !== 0) return
+    const target = e.target as HTMLElement
+    if (target.dataset?.marquee === undefined) return
+    const content = contentRef.current
+    if (!content) return
+    e.preventDefault()
+    const origin = content.getBoundingClientRect()
+    const start = { x: e.clientX, y: e.clientY }
+    // Shift/⌘-drag adds to the existing selection instead of replacing it.
+    const base = e.shiftKey || e.metaKey ? selectedClipIds : []
+    let moved = false
+
+    const hitTest = (cur: { x: number; y: number }): string[] => {
+      const t0 = pxToTime(Math.min(start.x, cur.x) - origin.left, pxPerSec)
+      const t1 = pxToTime(Math.max(start.x, cur.x) - origin.left, pxPerSec)
+      const yMin = Math.min(start.y, cur.y)
+      const yMax = Math.max(start.y, cur.y)
+      const hits: string[] = []
+      for (const track of tracks) {
+        const lane = laneEls.current.get(track.id)
+        if (!lane) continue
+        const r = lane.getBoundingClientRect()
+        if (r.bottom < yMin || r.top > yMax) continue
+        for (const clip of track.clips) {
+          if (clip.offsetSec < t1 && clip.offsetSec + clip.durationSec > t0) hits.push(clip.id)
+        }
+      }
+      return hits
+    }
+
+    const onMove = (ev: PointerEvent): void => {
+      const cur = { x: ev.clientX, y: ev.clientY }
+      if (!moved && Math.hypot(cur.x - start.x, cur.y - start.y) < 4) return
+      moved = true
+      setMarquee({
+        x: Math.min(start.x, cur.x) - origin.left,
+        y: Math.min(start.y, cur.y) - origin.top,
+        w: Math.abs(cur.x - start.x),
+        h: Math.abs(cur.y - start.y)
+      })
+      onSelectClips([...new Set([...base, ...hitTest(cur)])])
+    }
+    const onUp = (ev: PointerEvent): void => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      setMarquee(null)
+      if (!moved) {
+        // Plain click on empty strip: clear the selection and seek there.
+        onSelectClips([])
+        scrubToClientX(ev.clientX)
+      }
+    }
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+  }
+
+  // The header gutter and the lane strip are independent scroll containers so
+  // the strip can scroll horizontally while the gutter stays put. Mirror their
+  // vertical scroll so track headers always line up with their lanes; the ruler
+  // and gutter corner stay pinned via `sticky`. Guarded by the equality check:
+  // assigning an already-equal scrollTop fires no scroll event, so no loop.
+  const syncVerticalScroll = useCallback((source: 'gutter' | 'strip'): void => {
+    const gutter = gutterRef.current
+    const strip = scrollRef.current
+    if (!gutter || !strip) return
+    if (source === 'gutter' && strip.scrollTop !== gutter.scrollTop) strip.scrollTop = gutter.scrollTop
+    else if (source === 'strip' && gutter.scrollTop !== strip.scrollTop) gutter.scrollTop = strip.scrollTop
+  }, [])
+
   // Keep the playhead in view while playing.
   useEffect(() => {
     if (!playing) return
@@ -228,14 +316,51 @@ export default function Timeline({
     else if (x > el.scrollLeft + el.clientWidth - margin) el.scrollLeft = x - el.clientWidth + margin
   }, [currentTime, playing, pxPerSec])
 
+  // Trackpad pinch-to-zoom. Chromium delivers a pinch as a wheel event with
+  // ctrlKey set; zoom around the cursor so the time under it stays put. The
+  // listener is native + non-passive so preventDefault stops the browser's own
+  // page zoom.
+  const pendingZoomAnchor = useRef<{ time: number; viewportX: number } | null>(null)
+  useEffect(() => {
+    const el = scrollRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent): void => {
+      if (!e.ctrlKey) return
+      e.preventDefault()
+      const viewportX = e.clientX - el.getBoundingClientRect().left
+      const time = pxToTime(el.scrollLeft + viewportX, pxPerSec)
+      const next = Math.min(maxZoom, Math.max(minZoom, zoom * Math.exp(-e.deltaY * 0.01)))
+      if (next === zoom) return
+      pendingZoomAnchor.current = { time, viewportX }
+      onZoomChange(next)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [pxPerSec, zoom, minZoom, maxZoom, onZoomChange])
+
+  // Once the pinch has changed pxPerSec, re-anchor the scroll so the cursor's
+  // time lands back under it.
+  useEffect(() => {
+    const anchor = pendingZoomAnchor.current
+    const el = scrollRef.current
+    if (!anchor || !el) return
+    pendingZoomAnchor.current = null
+    el.scrollLeft = Math.max(0, timeToPx(anchor.time, pxPerSec) - anchor.viewportX)
+  }, [pxPerSec])
+
   const overlayTracks = tracks.filter((t) => t.kind === 'overlay')
   const mainTrack = tracks.find((t) => t.kind === 'main')
 
   return (
-    <div className="flex min-w-0 flex-1">
-      {/* Track headers gutter (fixed; outside the horizontal scroll). */}
-      <div className="flex w-[124px] flex-shrink-0 flex-col border-r border-white/[0.07] bg-[#161614]">
-        <div className="flex h-[22px] items-end pb-0.5">
+    <div className="flex min-h-0 min-w-0 flex-1">
+      {/* Track headers gutter (fixed horizontally; scrolls vertically in sync
+          with the lane strip so headers stay aligned with their lanes). */}
+      <div
+        ref={gutterRef}
+        onScroll={() => syncVerticalScroll('gutter')}
+        className="flex w-[124px] min-h-0 flex-shrink-0 flex-col overflow-y-auto border-r border-white/[0.07] bg-[#161614] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        <div className="sticky top-0 z-20 flex h-[22px] flex-none items-end bg-[#161614] pb-0.5">
           <button
             type="button"
             className="flex cursor-pointer items-center gap-1 rounded-md px-1.5 py-0.5 text-[9px] font-semibold tracking-[0.08em] text-fg-dim uppercase transition-colors hover:bg-white/[0.06] hover:text-fg [&>svg]:block"
@@ -245,7 +370,7 @@ export default function Timeline({
             <PlusIcon size={10} /> Track
           </button>
         </div>
-        <div className="flex flex-col gap-1">
+        <div className="flex flex-none flex-col gap-1">
           <button
             type="button"
             className="group relative flex h-[22px] w-full items-center gap-1.5 border-y border-white/[0.07] bg-[#242420] px-1.5 text-[9px] font-semibold tracking-[0.1em] text-fg-dim uppercase transition-colors hover:bg-[#2a2a26] hover:text-fg"
@@ -337,7 +462,11 @@ export default function Timeline({
       </div>
 
       {/* Scrollable strip: ruler + lanes + playheads share one pxPerSec. */}
-      <div className="min-w-0 flex-1 overflow-x-auto overflow-y-hidden" ref={scrollRef}>
+      <div
+        className="min-h-0 min-w-0 flex-1 overflow-auto"
+        ref={scrollRef}
+        onScroll={() => syncVerticalScroll('strip')}
+      >
         <div
           className="relative min-w-full"
           ref={contentRef}
@@ -347,6 +476,7 @@ export default function Timeline({
               'linear-gradient(to right, rgba(255,255,255,0.055) 1px, transparent 1px), linear-gradient(to right, rgba(255,255,255,0.022) 1px, transparent 1px)',
             backgroundSize: `${majorGridPx}px 100%, ${minorGridPx}px 100%`
           }}
+          onPointerDown={beginMarquee}
           onPointerMove={(e) => {
             const rect = contentRef.current?.getBoundingClientRect()
             if (!rect) return
@@ -354,9 +484,17 @@ export default function Timeline({
           }}
           onPointerLeave={() => setHoverTime(null)}
         >
-          <TimelineRuler duration={duration} pxPerSec={pxPerSec} onScrub={scrubToClientX} />
-          <div className="relative flex flex-col gap-1">
-            <div className="relative h-[22px] flex-none border-y border-white/[0.07] bg-[#181816]" aria-hidden>
+          {/* Sticky seek header: stays pinned to the top while the lanes scroll
+              vertically, and rides the horizontal scroll so ticks stay aligned. */}
+          <div className="sticky top-0 z-[3] bg-bg">
+            <TimelineRuler duration={duration} pxPerSec={pxPerSec} onScrub={scrubToClientX} />
+          </div>
+          <div className="relative isolate flex flex-col gap-1" data-marquee="">
+            <div
+              className="relative h-[22px] flex-none border-y border-white/[0.07] bg-[#181816]"
+              data-marquee=""
+              aria-hidden
+            >
               <span className="absolute inset-y-0 left-0 w-0.5 bg-white/15" />
             </div>
             {!overlaysCollapsed && overlayTracks.map((track) => (
@@ -390,9 +528,8 @@ export default function Timeline({
                   ready={ready}
                   locked={track.locked}
                   hidden={track.hidden}
-                  selectedId={selectedClipId}
+                  selectedIds={selectedClipIds}
                   onSelect={onSelectClip}
-                  onSeek={onSeek}
                   onMove={onMoveClip}
                   onTrim={onTrimClip}
                   onDropAsset={onDropAsset}
@@ -400,7 +537,11 @@ export default function Timeline({
                 />
               </div>
             ))}
-            <div className="relative h-[22px] flex-none border-y border-white/[0.07] bg-[#181816]" aria-hidden>
+            <div
+              className="relative h-[22px] flex-none border-y border-white/[0.07] bg-[#181816]"
+              data-marquee=""
+              aria-hidden
+            >
               <span className="absolute inset-y-0 left-0 w-0.5 bg-white/15" />
             </div>
             {!platformCollapsed && mainTrack && (
@@ -422,9 +563,8 @@ export default function Timeline({
                   ready={ready}
                   locked={mainTrack.locked}
                   hidden={mainTrack.hidden}
-                  selectedId={selectedClipId}
+                  selectedIds={selectedClipIds}
                   onSelect={onSelectClip}
-                  onSeek={onSeek}
                   onMove={onMoveClip}
                   onTrim={onTrimClip}
                   onDropAsset={onDropAsset}
@@ -456,6 +596,18 @@ export default function Timeline({
                 {hoverLabel(hoverTime)}
               </span>
             </div>
+          )}
+          {marquee && (
+            <div
+              className="pointer-events-none absolute z-[6] rounded-[3px] border border-accent/80 bg-accent/15"
+              style={{
+                left: `${marquee.x}px`,
+                top: `${marquee.y}px`,
+                width: `${marquee.w}px`,
+                height: `${marquee.h}px`
+              }}
+              aria-hidden
+            />
           )}
           <Playhead currentTime={currentTime} pxPerSec={pxPerSec} onScrub={scrubToClientX} />
         </div>

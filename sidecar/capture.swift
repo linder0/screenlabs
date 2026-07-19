@@ -656,7 +656,15 @@ let tapCallback: CGEventTapCallBack = { _, type, event, _ in
     case .scrollWheel:
         eventLog.write(String(format: #"{"type":"scroll","t":%.4f,"x":%.5f,"y":%.5f}"#, t, x, y))
     case .keyDown:
-        eventLog.write(String(format: #"{"type":"key","t":%.4f}"#, t))
+        // Autorepeat would spam the log (and the keystroke overlay) while a key is held.
+        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { break }
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        var mods = 0
+        if event.flags.contains(.maskCommand) { mods |= 1 }
+        if event.flags.contains(.maskShift) { mods |= 2 }
+        if event.flags.contains(.maskAlternate) { mods |= 4 }
+        if event.flags.contains(.maskControl) { mods |= 8 }
+        eventLog.write(String(format: #"{"type":"key","t":%.4f,"code":%d,"mods":%d}"#, t, code, mods))
     default:
         break
     }

@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
+import { clipboard, contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron'
 import type { AiApi, NotchApi, NotchProject, OverlayApi, ProjectApi, RecorderApi, WindowInfo } from '@shared/types'
 
 /** Subscribe to an IPC channel; returns an unsubscribe function. */
@@ -70,13 +70,15 @@ const aiApi: AiApi = {
 const notch: NotchApi = {
   resize: (width, height) => ipcRenderer.send('notch:resize', width, height),
   setUiRects: (rects) => ipcRenderer.send('notch:ui-rects', rects),
+  setInteractive: (interactive) => ipcRenderer.send('notch:set-interactive', interactive),
   getProject: () => ipcRenderer.invoke('notch:get-project'),
   onProject: (cb) => subscribe<[NotchProject | null]>('notch:project', cb),
   update: (project) => ipcRenderer.send('notch:update', project),
   focusEditor: () => ipcRenderer.send('notch:focus-editor'),
   openProject: (folder) => ipcRenderer.send('notch:open-project', folder),
   showHome: () => ipcRenderer.send('notch:show-home'),
-  importFiles: (paths) => ipcRenderer.send('notch:import-files', paths)
+  importFiles: (paths) => ipcRenderer.send('notch:import-files', paths),
+  notifyInteraction: () => ipcRenderer.send('notch:interacting')
 }
 
 contextBridge.exposeInMainWorld('recorder', recorder)
@@ -90,12 +92,34 @@ contextBridge.exposeInMainWorld('media', {
   getFilePath: (file: File) => webUtils.getPathForFile(file)
 })
 
+// Clip clipboard: timeline-clip payloads ride the OS clipboard under a custom
+// format, so copying anything else (in any app) naturally invalidates them and
+// ⌘V precedence between clips and external media resolves itself.
+const CLIP_CLIPBOARD_FORMAT = 'application/x-screen-studio-clip'
+contextBridge.exposeInMainWorld('clipClipboard', {
+  write: (json: string): void => clipboard.writeBuffer(CLIP_CLIPBOARD_FORMAT, Buffer.from(json, 'utf8')),
+  read: (): string | null => {
+    // Don't gate on availableFormats(): macOS maps custom formats to dynamic
+    // UTIs, so the literal name isn't listed even when the data is present.
+    // readBuffer maps the same string back and returns an empty buffer when the
+    // format is absent (e.g. after copying something else), which reads as null.
+    try {
+      const buf = clipboard.readBuffer(CLIP_CLIPBOARD_FORMAT)
+      return buf && buf.length > 0 ? buf.toString('utf8') : null
+    } catch {
+      return null
+    }
+  }
+})
+
 // Editor-window events.
 contextBridge.exposeInMainWorld('editorEvents', {
   onRecordingLoaded: (cb: (meta: unknown) => void) => subscribe<[unknown]>('recording-loaded', cb),
   onExportRequested: (cb: () => void) => subscribe('menu:export', cb),
   onHistoryRequested: (cb: (action: 'undo' | 'redo') => void) =>
     subscribe<['undo' | 'redo']>('menu:history', cb),
+  onClipboardRequested: (cb: (action: 'cut' | 'copy' | 'duplicate') => void) =>
+    subscribe<['cut' | 'copy' | 'duplicate']>('menu:clipboard', cb),
   isFullscreen: () => ipcRenderer.invoke('window:is-fullscreen'),
   onFullscreenChanged: (cb: (isFullscreen: boolean) => void) =>
     subscribe<[boolean]>('window:fullscreen-changed', cb),

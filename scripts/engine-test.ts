@@ -7,6 +7,8 @@ import { normalizeSourceCrop } from '../src/renderer/src/engine/crop'
 import { buildCursorTrack } from '../src/renderer/src/engine/cursor'
 import {
   cutRange,
+  insertClipAt,
+  insertClipsAt,
   moveClip,
   moveClipOnTrack,
   splitAt,
@@ -14,9 +16,17 @@ import {
   totalDuration,
   trimClipOnTrack
 } from '../src/renderer/src/engine/edits'
+import { collectClips, planDuplicate, planPaste } from '../src/renderer/src/engine/clipboard'
 import { canvasPointToVideo, computeCardLayout, videoPointToCanvas } from '../src/renderer/src/engine/layout'
 import { buildSequence } from '../src/renderer/src/engine/sequence'
 import { DEFAULT_STYLE, outputDimensions } from '../src/renderer/src/engine/types'
+import {
+  decideActivation,
+  pointerInNotchRects,
+  shouldShowNotch,
+  type ActivationState,
+  type NotchVisibilityState
+} from '../src/main/activation'
 import type { ClipDoc, LoadedAsset, RawEvent, TrackDoc } from '../src/shared/types'
 
 let failures = 0
@@ -287,6 +297,68 @@ check('splitAt produces three clips', split.length === 3, `len=${split.length}`)
 check('splitAt preserves duration', Math.abs(totalDuration(split) - 12) < 1e-9)
 check('splitAt cuts at the right source point', split[0].outSec === 5 && split[1].inSec === 5)
 
+const pasted = insertClipAt(clips, clip('cp', 'b', 0, 2), 3)
+check('insertClipAt splits at the playhead', pasted.length === 4, `len=${pasted.length}`)
+check('insertClipAt grows the timeline', Math.abs(totalDuration(pasted) - 14) < 1e-9)
+check(
+  'insertClipAt lands at the split point',
+  pasted[1].id === 'cp' && pasted[0].outSec === 5 && pasted[2].inSec === 5
+)
+const prepended = insertClipAt(clips, clip('cp2', 'b', 0, 2), 0)
+check('insertClipAt at 0 prepends', prepended.length === 3 && prepended[0].id === 'cp2')
+const appended = insertClipAt(clips, clip('cp3', 'b', 0, 2), 12)
+check('insertClipAt at the end appends', appended.length === 3 && appended[2].id === 'cp3')
+const nearBoundary = insertClipAt(clips, clip('cp4', 'b', 0, 2), 5.9)
+check(
+  'insertClipAt snaps to a boundary inside the min-clip margin',
+  nearBoundary.length === 3 && nearBoundary[1].id === 'cp4'
+)
+const multiPasted = insertClipsAt(clips, [clip('m1', 'b', 0, 2), clip('m2', 'a', 1, 3)], 3)
+check(
+  'insertClipsAt inserts a contiguous run at the split point',
+  multiPasted.length === 5 && multiPasted[1].id === 'm1' && multiPasted[2].id === 'm2'
+)
+check('insertClipsAt grows the timeline by the run length', Math.abs(totalDuration(multiPasted) - 16) < 1e-9)
+check('insertClipsAt with no clips is a no-op', insertClipsAt(clips, [], 3) === clips)
+
+// --- Clipboard (copy / paste / duplicate) ------------------------------------
+let cbSeq = 0
+const cbEnv = {
+  kindOf: (assetId: string) => assets.get(assetId)?.kind,
+  newClipId: () => `paste-${cbSeq++}`,
+  newTrackId: () => `ptrack-${cbSeq++}`
+}
+
+const copiedMain = collectClips([mainTrack(clips)], ['c2'], (id) => (id === 'c2' ? 6 : 0))
+check('collectClips captures the selected clip', copiedMain?.clips[0]?.clip.id === 'c2')
+check('collectClips records the resolved global start', copiedMain!.clips[0].globalStart === 6)
+check('collectClips returns null for an empty selection', collectClips([mainTrack(clips)], [], () => 0) === null)
+
+const mainPastePlan = planPaste([mainTrack(clips)], copiedMain!, 3, cbEnv)
+check('planPaste inserts a run on the main track', mainPastePlan!.tracks[0].clips.length === 4)
+check('planPaste selects the pasted clip', mainPastePlan!.selectedIds.length === 1)
+
+const overlayPayload = collectClips([overlayTrack], ['o1'], () => 0)!
+const spillPlan = planPaste([overlayTrack], overlayPayload, 10, cbEnv)
+check('planPaste spills a colliding overlay onto a new track', spillPlan!.tracks.length === 2)
+const homePlan = planPaste([overlayTrack], overlayPayload, 0, cbEnv)
+check(
+  'planPaste keeps a non-colliding overlay on its own track',
+  homePlan!.tracks.length === 1 && homePlan!.tracks[0].clips.length === 2
+)
+
+const foreignPayload = {
+  clips: [{ clip: clip('x', 'zzz', 0, 2), trackKind: 'main' as const, trackId: 't', globalStart: 0 }]
+}
+check('planPaste returns null for unknown-asset payloads', planPaste([mainTrack(clips)], foreignPayload, 0, cbEnv) === null)
+
+const dupPlan = planDuplicate([mainTrack(clips)], ['c1'], { newClipId: () => 'dup1' })
+check(
+  'planDuplicate inserts a copy right after the original',
+  dupPlan!.tracks[0].clips.length === 3 && dupPlan!.tracks[0].clips[1].id === 'dup1'
+)
+check('planDuplicate returns null when nothing is selected', planDuplicate([mainTrack(clips)], [], { newClipId: () => 'x' }) === null)
+
 const cut = cutRange(clips, 5, 8)
 check('cutRange shortens the timeline', Math.abs(totalDuration(cut) - 9) < 1e-9, `dur=${totalDuration(cut)}`)
 check('cutRange spans clip boundary', cut.length === 2 && cut[0].outSec === 7 && cut[1].inSec === 2)
@@ -314,6 +386,137 @@ check(
   splitOverlayTrack.clips[0].outSec === 2 &&
     splitOverlayTrack.clips[1].inSec === 2 &&
     splitOverlayTrack.clips[1].offsetSec === 11
+)
+
+// --- App activation (Cmd-Tab / Dock / did-become-active) ---------------------
+// Guards the notch-pill tab-in regressions: with the pill on, the app always
+// has a window so `activate` never fires — `did-become-active` must surface the
+// editor, and must reopen the last project instead of dropping to empty home.
+const baseActivation: ActivationState = {
+  isE2E: false,
+  isRecording: false,
+  widgetVisible: false,
+  hasEditorWindow: false,
+  editorFocused: false,
+  currentProjectFolder: null,
+  lastProjectFolder: null,
+  notchInteracting: false
+}
+const activate = (patch: Partial<ActivationState>, trigger: 'activate' | 'did-become-active' = 'did-become-active') =>
+  decideActivation({ ...baseActivation, ...patch }, trigger)
+
+check('activation: E2E never touches windows', activate({ isE2E: true, hasEditorWindow: true }).type === 'none')
+check('activation: never steals focus mid-recording', activate({ isRecording: true, hasEditorWindow: true }).type === 'none')
+check('activation: never surfaces over the recorder widget', activate({ widgetVisible: true }).type === 'none')
+check(
+  'activation: existing editor is brought forward',
+  activate({ hasEditorWindow: true }).type === 'focus-editor'
+)
+check(
+  'activation: no editor reopens the current project',
+  JSON.stringify(activate({ currentProjectFolder: '/p/current' })) ===
+    JSON.stringify({ type: 'open-project', folder: '/p/current' })
+)
+check(
+  'activation: no editor + no current falls back to last project (not empty home)',
+  JSON.stringify(activate({ lastProjectFolder: '/p/last' })) ===
+    JSON.stringify({ type: 'open-project', folder: '/p/last' })
+)
+check('activation: no project anywhere falls back to home', activate({}).type === 'open-home')
+// The fullscreen + refocus distinction: did-become-active must skip only when an
+// editor is genuinely FOCUSED (front). A fullscreen editor showing the pill on
+// another Space is NOT focused, so it must still surface.
+check(
+  'activation: did-become-active no-ops when an editor is already focused',
+  activate({ hasEditorWindow: true, editorFocused: true }, 'did-become-active').type === 'none'
+)
+check(
+  'activation: fullscreen editor (visible but NOT focused) still surfaces',
+  activate({ hasEditorWindow: true, editorFocused: false }, 'did-become-active').type === 'focus-editor'
+)
+check(
+  'activation: Dock click surfaces even when an editor is focused',
+  activate({ hasEditorWindow: true, editorFocused: true }, 'activate').type === 'focus-editor'
+)
+// Clicking the pill can make the app frontmost, but the notch is never a page:
+// interacting with it must NOT surface/open the editor (that only drops the
+// switcher). Explicit "open in editor" clicks bypass this via their own IPC.
+check(
+  'activation: notch interaction never surfaces an existing editor',
+  activate({ hasEditorWindow: true, notchInteracting: true }, 'did-become-active').type === 'none'
+)
+check(
+  'activation: notch interaction never opens a project',
+  activate({ currentProjectFolder: '/p/current', notchInteracting: true }, 'did-become-active').type === 'none'
+)
+check(
+  'activation: notch interaction suppresses even a Dock/activate trigger',
+  activate({ hasEditorWindow: true, notchInteracting: true }, 'activate').type === 'none'
+)
+
+// --- Notch click-through hit-test --------------------------------------------
+// The single source of truth shared by the click-through cursor poll and the
+// race-free "did this activation come from the notch?" check. Rects are
+// window-relative; the point is in screen space, so it's offset by the window
+// origin. These lock in the recurring notch click bugs (clicks falling through
+// the pane, pill clicks surfacing the editor).
+const notchWin = { x: 100, y: 0 } // window top-left on screen
+// A 220px pill at the window's top, and a wide files pane below it.
+const pillRect = { x: 260, y: 6, width: 220, height: 34 }
+const paneRect = { x: 100, y: 60, width: 540, height: 133 }
+const inRects = (px: number, py: number, rects = [pillRect, paneRect]): boolean =>
+  pointerInNotchRects(px, py, notchWin.x, notchWin.y, rects)
+
+check('notch hit-test: point over the pill (screen coords) is inside', inRects(100 + 300, 20))
+check('notch hit-test: point over the pane is inside', inRects(100 + 300, 120))
+check(
+  'notch hit-test: point in the gap between pill and pane is click-through',
+  !inRects(100 + 300, 50)
+)
+check('notch hit-test: point outside all rects is click-through', !inRects(100 + 700, 300))
+check(
+  'notch hit-test: window offset is applied (same screen point flips as the window moves)',
+  // Screen point (300,20): outside when the window sits at x=100 (pill is at
+  // screen x[360,580)), but inside once the window is at x=0 (pill at x[260,480)).
+  !inRects(300, 20) && pointerInNotchRects(300, 20, 0, 0, [pillRect])
+)
+check(
+  'notch hit-test: no published rects means fully click-through (nothing eats clicks)',
+  !inRects(100 + 300, 20, [])
+)
+check(
+  'notch hit-test: right/bottom edges are exclusive (half-open), left/top inclusive',
+  inRects(100 + 260, 6) && !inRects(100 + 480, 40)
+)
+
+// --- Notch pill visibility ---------------------------------------------------
+// The ambient pill shows ONLY when enabled, not mid-recording, and the app is
+// backgrounded — so it never overlaps the editor's own chrome while you work,
+// and reappears when you switch to another app. Hiding is keyed off window focus
+// (a non-activating pill click can't focus an editor), so a pill click never
+// hides it — locking in the "clicking the pill toggles the dropdown, doesn't
+// open the project / vanish" fix.
+const baseNotch: NotchVisibilityState = {
+  isE2E: false,
+  notchEnabled: true,
+  isRecording: false,
+  appActive: false
+}
+const notchVis = (patch: Partial<NotchVisibilityState>): boolean =>
+  shouldShowNotch({ ...baseNotch, ...patch })
+
+check('notch visibility: shown when enabled + backgrounded + idle', notchVis({}) === true)
+check('notch visibility: hidden while the app is frontmost', notchVis({ appActive: true }) === false)
+check('notch visibility: hidden when disabled', notchVis({ notchEnabled: false }) === false)
+check('notch visibility: hidden during a recording', notchVis({ isRecording: true }) === false)
+check('notch visibility: hidden in E2E even if otherwise eligible', notchVis({ isE2E: true }) === false)
+check(
+  'notch visibility: disabled beats backgrounded (stays hidden when toggled off)',
+  notchVis({ notchEnabled: false, appActive: false }) === false
+)
+check(
+  'notch visibility: recording beats backgrounded (never bleeds into capture)',
+  notchVis({ isRecording: true, appActive: false }) === false
 )
 
 if (failures > 0) {

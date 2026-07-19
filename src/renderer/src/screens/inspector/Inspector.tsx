@@ -8,7 +8,6 @@ import { CursorPanel } from './panels/CursorPanel'
 import { TranscriptPanel } from './panels/TranscriptPanel'
 import { AudioPanel } from './panels/AudioPanel'
 import { CameraPanel } from './panels/CameraPanel'
-import { AnimationPanel } from './panels/AnimationPanel'
 import { AiPanel } from './panels/AiPanel'
 
 export { InspectorTabs } from './InspectorTabs'
@@ -57,13 +56,8 @@ export default function Inspector({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto px-editor-edge py-editor-edge">
       {tab === 'background' && <BackgroundPanel style={style} set={set} />}
-      {tab === 'cursor' && <CursorPanel style={style} set={set} />}
-      {tab === 'transcript' && <TranscriptPanel ai={ai} currentTime={currentTime} onSeek={onSeek} />}
-      {tab === 'audio' && (
-        <AudioPanel style={style} set={set} selectedClip={selectedClip} onSetClipVolume={onSetClipVolume} />
-      )}
-      {tab === 'camera' && (
-        <CameraPanel
+      {tab === 'cursor' && (
+        <CursorPanel
           style={style}
           set={set}
           duration={duration}
@@ -75,10 +69,13 @@ export default function Inspector({
           onUpdateZoom={onUpdateZoom}
           onRemoveZoom={onRemoveZoom}
           onRedetectZooms={onRedetectZooms}
-          hasWebcam={hasWebcam}
         />
       )}
-      {tab === 'animation' && <AnimationPanel />}
+      {tab === 'camera' && <CameraPanel style={style} set={set} hasWebcam={hasWebcam} />}
+      {tab === 'audio' && (
+        <AudioPanel style={style} set={set} selectedClip={selectedClip} onSetClipVolume={onSetClipVolume} />
+      )}
+      {tab === 'transcript' && <TranscriptPanel ai={ai} currentTime={currentTime} onSeek={onSeek} />}
       {tab === 'ai' && <AiPanel ai={ai} />}
     </div>
   )

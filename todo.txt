@@ -1,0 +1,5 @@
+- add easing for zoom
+- add cross platform
+- when editing in right panel keybinds stop working unless tl is clicked into
+- i want to add grid stuff to the preview Editor
+- add snapping/other capcut features to tl feature

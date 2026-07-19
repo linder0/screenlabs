@@ -216,6 +216,25 @@ function normalizeTracks(doc: ProjectDoc): ProjectDoc {
   doc.version = 2
   doc.mediaFolders ??= []
   const folderIds = new Set(doc.mediaFolders.map((folder) => folder.id))
+  // Sanitize nesting: drop parents that don't exist or would form a cycle so a
+  // corrupt document can never make the media bin unreachable/infinite.
+  for (const folder of doc.mediaFolders) {
+    if (!folder.parentId) continue
+    if (!folderIds.has(folder.parentId)) {
+      delete folder.parentId
+      continue
+    }
+    const seen = new Set<string>([folder.id])
+    let ancestor = doc.mediaFolders.find((f) => f.id === folder.parentId)
+    while (ancestor) {
+      if (seen.has(ancestor.id)) {
+        delete folder.parentId
+        break
+      }
+      seen.add(ancestor.id)
+      ancestor = ancestor.parentId ? doc.mediaFolders.find((f) => f.id === ancestor!.parentId) : undefined
+    }
+  }
   for (const asset of doc.assets) {
     asset.storage ??= isAbsolute(asset.source) ? 'external' : 'managed'
     if (asset.kind === 'recording') asset.captureId ??= basename(asset.source)

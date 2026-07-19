@@ -14,13 +14,18 @@ interface MediaGroup {
   folderId?: string
   kind?: AssetKind
   custom: boolean
+  /** Nesting depth (root folders and kind groups are 0). */
+  depth: number
   items: LoadedAsset[]
 }
 type PendingDelete =
   | { kind: 'assets'; ids: string[]; names: string[] }
-  | { kind: 'folder'; folder: MediaFolder; ids: string[] }
+  | { kind: 'folder'; folder: MediaFolder; ids: string[]; folderIds: string[] }
 
 const MEDIA_REORDER_DRAG_TYPE = 'application/x-ssd-media-reorder'
+const FOLDER_DRAG_TYPE = 'application/x-ssd-folder-reorder'
+/** Horizontal indent per nesting level, in pixels. */
+const FOLDER_INDENT = 12
 
 /** Automatic explorer groups, in display order. */
 const GROUPS: { kind: AssetKind; label: string }[] = [
@@ -107,26 +112,57 @@ export default function MediaPanel({
   const [editingFolderId, setEditingFolderId] = useState<string | null>(null)
   const [dropTarget, setDropTarget] = useState<{ assetId: string; edge: DropEdge } | null>(null)
   const [dropGroupKey, setDropGroupKey] = useState<string | null>(null)
+  const [draggingFolderId, setDraggingFolderId] = useState<string | null>(null)
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
   const [deleting, setDeleting] = useState(false)
   const selectionAnchorRef = useRef<string | null>(null)
 
-  const groups: MediaGroup[] = [
-    ...folders.map((folder) => ({
-      key: `folder:${folder.id}`,
-      label: folder.name,
-      folderId: folder.id,
-      custom: true,
-      items: assets.filter((asset) => asset.folderId === folder.id)
-    })),
-    ...GROUPS.map(({ kind, label }) => ({
-      key: `kind:${kind}`,
-      label,
-      kind,
-      custom: false,
-      items: assets.filter((asset) => !asset.folderId && asset.kind === kind)
-    })).filter((group) => assets.some((asset) => asset.kind === group.kind))
-  ]
+  // Children indexed by parent, preserving the display order of `folders`. A
+  // folder whose parent is missing is treated as a root-level folder.
+  const folderIds = new Set(folders.map((folder) => folder.id))
+  const childrenByParent = new Map<string, MediaFolder[]>()
+  const rootFolders: MediaFolder[] = []
+  for (const folder of folders) {
+    const parentId = folder.parentId && folderIds.has(folder.parentId) ? folder.parentId : undefined
+    if (!parentId) {
+      rootFolders.push(folder)
+      continue
+    }
+    const siblings = childrenByParent.get(parentId) ?? []
+    siblings.push(folder)
+    childrenByParent.set(parentId, siblings)
+  }
+
+  // Flatten the folder tree into an ordered render list, skipping subtrees whose
+  // ancestor is collapsed. Kind groups for unfiled assets follow at the root.
+  const folderGroups: MediaGroup[] = []
+  const walkFolders = (siblings: MediaFolder[], depth: number): void => {
+    for (const folder of siblings) {
+      folderGroups.push({
+        key: `folder:${folder.id}`,
+        label: folder.name,
+        folderId: folder.id,
+        custom: true,
+        depth,
+        items: assets.filter((asset) => asset.folderId === folder.id)
+      })
+      if (!collapsed.has(`folder:${folder.id}`)) {
+        walkFolders(childrenByParent.get(folder.id) ?? [], depth + 1)
+      }
+    }
+  }
+  walkFolders(rootFolders, 0)
+
+  const kindGroups: MediaGroup[] = GROUPS.map(({ kind, label }) => ({
+    key: `kind:${kind}`,
+    label,
+    kind,
+    custom: false,
+    depth: 0,
+    items: assets.filter((asset) => !asset.folderId && asset.kind === kind)
+  })).filter((group) => group.items.length > 0)
+
+  const groups: MediaGroup[] = [...folderGroups, ...kindGroups]
   const visibleAssetIds = groups.flatMap((group) =>
     collapsed.has(group.key) ? [] : group.items.map((asset) => asset.id)
   )
@@ -138,9 +174,16 @@ export default function MediaPanel({
       return next
     })
 
-  const createFolder = (): void => {
+  const createFolder = (parentId?: string): void => {
     const id = `folder-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`
-    onFoldersChange([...folders, { id, name: 'New Folder' }])
+    onFoldersChange([...folders, { id, name: 'New Folder', parentId }])
+    if (parentId) {
+      setCollapsed((prev) => {
+        const next = new Set(prev)
+        next.delete(`folder:${parentId}`)
+        return next
+      })
+    }
     setEditingFolderId(id)
   }
 
@@ -150,13 +193,48 @@ export default function MediaPanel({
     setEditingFolderId(null)
   }
 
+  /** Every folder id in the subtree rooted at `rootId` (inclusive). */
+  const folderSubtree = (rootId: string): string[] => {
+    const result: string[] = [rootId]
+    for (let index = 0; index < result.length; index++) {
+      for (const child of childrenByParent.get(result[index]) ?? []) result.push(child.id)
+    }
+    return result
+  }
+
+  /** True when `candidateParentId` sits inside the subtree of `folderId`, which
+   * would create a cycle if we reparented `folderId` under it. */
+  const wouldCycle = (folderId: string, candidateParentId: string | undefined): boolean => {
+    if (!candidateParentId) return false
+    if (folderId === candidateParentId) return true
+    const subtree = new Set(folderSubtree(folderId))
+    return subtree.has(candidateParentId)
+  }
+
+  const moveFolder = (folderId: string, newParentId: string | undefined): void => {
+    const folder = folders.find((item) => item.id === folderId)
+    if (!folder || folder.parentId === newParentId || wouldCycle(folderId, newParentId)) return
+    onFoldersChange(
+      folders.map((item) => (item.id === folderId ? { ...item, parentId: newParentId } : item))
+    )
+    if (newParentId) {
+      setCollapsed((prev) => {
+        const next = new Set(prev)
+        next.delete(`folder:${newParentId}`)
+        return next
+      })
+    }
+  }
+
   const requestFolderDelete = (folderId: string): void => {
     const folder = folders.find((item) => item.id === folderId)
     if (!folder) return
+    const subtree = new Set(folderSubtree(folderId))
     setPendingDelete({
       kind: 'folder',
       folder,
-      ids: assets.filter((asset) => asset.folderId === folderId).map((asset) => asset.id)
+      folderIds: [...subtree],
+      ids: assets.filter((asset) => asset.folderId && subtree.has(asset.folderId)).map((asset) => asset.id)
     })
   }
 
@@ -179,11 +257,11 @@ export default function MediaPanel({
       onFocusAsset(null)
 
       if (pendingDelete.kind === 'folder' && deletedIds.length === pendingDelete.ids.length) {
-        const folderId = pendingDelete.folder.id
-        onFoldersChange(folders.filter((folder) => folder.id !== folderId))
+        const removed = new Set(pendingDelete.folderIds)
+        onFoldersChange(folders.filter((folder) => !removed.has(folder.id)))
         setCollapsed((previous) => {
           const next = new Set(previous)
-          next.delete(`folder:${folderId}`)
+          for (const id of removed) next.delete(`folder:${id}`)
           return next
         })
       }
@@ -221,6 +299,7 @@ export default function MediaPanel({
   const finishDrop = (): void => {
     setDropTarget(null)
     setDropGroupKey(null)
+    setDraggingFolderId(null)
   }
 
   useEffect(() => {
@@ -293,7 +372,7 @@ export default function MediaPanel({
           <button
             type="button"
             className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-md text-fg-dim transition-colors hover:bg-panel-hover hover:text-fg"
-            onClick={createFolder}
+            onClick={() => createFolder()}
             title="New media folder"
             aria-label="New media folder"
           >
@@ -327,6 +406,18 @@ export default function MediaPanel({
         aria-multiselectable="true"
         tabIndex={0}
         onDragEnd={finishDrop}
+        onDragOver={(event) => {
+          if (!event.dataTransfer.types.includes(FOLDER_DRAG_TYPE)) return
+          event.preventDefault()
+          event.dataTransfer.dropEffect = 'move'
+        }}
+        onDrop={(event) => {
+          const folderDragId = event.dataTransfer.getData(FOLDER_DRAG_TYPE)
+          if (!folderDragId) return
+          event.preventDefault()
+          moveFolder(folderDragId, undefined)
+          finishDrop()
+        }}
         onClick={(event) => {
           const target = event.target as HTMLElement
           if (!target.closest('[data-media-asset], [data-media-control]')) clearSelection()
@@ -354,7 +445,7 @@ export default function MediaPanel({
             {groups.map((group) => {
               const isOpen = !collapsed.has(group.key)
               return (
-                <div key={group.key}>
+                <div key={group.key} style={{ paddingLeft: group.depth * FOLDER_INDENT }}>
                   <GroupHeader
                     label={group.label}
                     count={group.items.length}
@@ -362,12 +453,29 @@ export default function MediaPanel({
                     custom={group.custom}
                     editing={group.custom && editingFolderId === group.folderId}
                     dropActive={dropGroupKey === group.key}
+                    draggable={group.custom && editingFolderId !== group.folderId}
                     onToggle={() => toggleGroup(group.key)}
                     onEdit={() => group.folderId && setEditingFolderId(group.folderId)}
                     onRename={(name) => group.folderId && renameFolder(group.folderId, name)}
                     onDelete={() => group.folderId && requestFolderDelete(group.folderId)}
+                    onCreateChild={() => group.folderId && createFolder(group.folderId)}
+                    onDragStart={(event) => {
+                      if (!group.custom || !group.folderId) return
+                      event.dataTransfer.setData(FOLDER_DRAG_TYPE, group.folderId)
+                      event.dataTransfer.effectAllowed = 'move'
+                      setDraggingFolderId(group.folderId)
+                    }}
                     onDragOver={(event) => {
-                      if (!event.dataTransfer.types.includes(MEDIA_REORDER_DRAG_TYPE)) return
+                      const types = event.dataTransfer.types
+                      if (types.includes(FOLDER_DRAG_TYPE)) {
+                        if (!group.custom || (draggingFolderId && wouldCycle(draggingFolderId, group.folderId))) return
+                        event.preventDefault()
+                        event.dataTransfer.dropEffect = 'move'
+                        setDropTarget(null)
+                        setDropGroupKey(group.key)
+                        return
+                      }
+                      if (!types.includes(MEDIA_REORDER_DRAG_TYPE)) return
                       event.preventDefault()
                       event.dataTransfer.dropEffect = 'move'
                       setDropTarget(null)
@@ -377,9 +485,18 @@ export default function MediaPanel({
                       if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDropGroupKey(null)
                     }}
                     onDrop={(event) => {
+                      const folderDragId = event.dataTransfer.getData(FOLDER_DRAG_TYPE)
+                      if (folderDragId) {
+                        event.preventDefault()
+                        event.stopPropagation()
+                        if (group.custom && group.folderId) moveFolder(folderDragId, group.folderId)
+                        finishDrop()
+                        return
+                      }
                       const assetId = event.dataTransfer.getData(MEDIA_REORDER_DRAG_TYPE)
                       if (!assetId) return
                       event.preventDefault()
+                      event.stopPropagation()
                       const source = assets.find((asset) => asset.id === assetId)
                       if (source && (group.custom || group.kind === source.kind)) {
                         moveAsset(assetId, group.folderId, null)
@@ -509,10 +626,13 @@ function GroupHeader({
   custom,
   editing,
   dropActive,
+  draggable,
   onToggle,
   onEdit,
   onRename,
   onDelete,
+  onCreateChild,
+  onDragStart,
   onDragOver,
   onDragLeave,
   onDrop
@@ -523,10 +643,13 @@ function GroupHeader({
   custom: boolean
   editing: boolean
   dropActive: boolean
+  draggable: boolean
   onToggle: () => void
   onEdit: () => void
   onRename: (name: string) => void
   onDelete: () => void
+  onCreateChild: () => void
+  onDragStart: (event: React.DragEvent<HTMLDivElement>) => void
   onDragOver: (event: React.DragEvent<HTMLDivElement>) => void
   onDragLeave: (event: React.DragEvent<HTMLDivElement>) => void
   onDrop: (event: React.DragEvent<HTMLDivElement>) => void
@@ -546,8 +669,10 @@ function GroupHeader({
       data-media-control
       className={cn(
         'group/folder flex w-full items-center gap-2 rounded-md px-1 py-1 text-left transition-colors hover:bg-panel-hover',
-        dropActive && 'bg-accent/[0.14] ring-1 ring-accent/50'
+        dropActive && 'bg-accent/[0.14] ring-1 ring-inset ring-accent/50'
       )}
+      draggable={draggable}
+      onDragStart={onDragStart}
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
@@ -592,15 +717,29 @@ function GroupHeader({
       )}
       <span className="flex-shrink-0 text-[10px] text-fg-dim/60 tabular-nums">{count}</span>
       {custom && !editing && (
-        <button
-          type="button"
-          className="hidden h-4 w-4 flex-shrink-0 cursor-pointer items-center justify-center rounded text-[14px] leading-none text-fg-dim group-hover/folder:flex hover:bg-white/10 hover:text-fg"
-          onClick={onDelete}
-          title={`Delete ${label}`}
-          aria-label={`Delete ${label}`}
-        >
-          ×
-        </button>
+        <>
+          <button
+            type="button"
+            className="hidden h-4 w-4 flex-shrink-0 cursor-pointer items-center justify-center rounded text-fg-dim group-hover/folder:flex hover:bg-white/10 hover:text-fg"
+            onClick={(event) => {
+              event.stopPropagation()
+              onCreateChild()
+            }}
+            title={`New folder inside ${label}`}
+            aria-label={`New folder inside ${label}`}
+          >
+            <PlusIcon size={11} />
+          </button>
+          <button
+            type="button"
+            className="hidden h-4 w-4 flex-shrink-0 cursor-pointer items-center justify-center rounded text-[14px] leading-none text-fg-dim group-hover/folder:flex hover:bg-white/10 hover:text-fg"
+            onClick={onDelete}
+            title={`Delete ${label}`}
+            aria-label={`Delete ${label}`}
+          >
+            ×
+          </button>
+        </>
       )}
     </div>
   )

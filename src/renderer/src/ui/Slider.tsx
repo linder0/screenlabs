@@ -65,10 +65,10 @@ interface SliderProps {
 /** Labeled range input with a live formatted value. */
 export function Slider({ label, value, min, max, step, onChange, format }: SliderProps): React.JSX.Element {
   return (
-    <label className="mb-3.5 block">
-      <span className="mb-1 flex justify-between text-[13px] text-fg">
+    <label className="mb-3 block">
+      <span className="mb-1 flex justify-between text-[12px] text-fg">
         {label}
-        <span className="rounded-md bg-panel-2 px-1.5 py-0.5 text-[11px] text-fg-dim tabular-nums">
+        <span className="rounded bg-panel-2 px-1.5 py-0.5 text-[10px] text-fg-dim tabular-nums">
           {format ? format(value) : value}
         </span>
       </span>

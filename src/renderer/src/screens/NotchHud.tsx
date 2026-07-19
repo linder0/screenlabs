@@ -1,13 +1,43 @@
-import { useEffect, useRef, useState } from 'react'
-import type { NotchFile, NotchProject, ProjectInfo } from '@shared/types'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { AssetKind, NotchFile, NotchProject, ProjectInfo } from '@shared/types'
 import { formatTime } from '@/util/format'
 import { cn } from '@/ui'
-import { ChevronDownIcon } from '@/components/icons'
+import { ChevronDownIcon, FilmIcon, ImageIcon, RecordIcon } from '@/components/icons'
 import appIcon from '@/assets/icon.png'
 
 /** Room for the shadow-notch-drop (20px offset + 60px blur) below the open
  * dropdown, so the window includes it instead of clipping it. */
 const SHADOW_PAD = 80
+
+/** How the files panel is ordered. `project.files` arrives in add order (oldest
+ * first), so "added" sorts just walk/reverse that order. */
+type SortMode = 'added-desc' | 'added-asc' | 'name-asc' | 'name-desc' | 'type'
+
+const SORT_OPTIONS: { value: SortMode; label: string }[] = [
+  { value: 'added-desc', label: 'Newest first' },
+  { value: 'added-asc', label: 'Oldest first' },
+  { value: 'name-asc', label: 'Name (A–Z)' },
+  { value: 'name-desc', label: 'Name (Z–A)' },
+  { value: 'type', label: 'File type' }
+]
+
+function sortFiles(files: NotchFile[], mode: SortMode): NotchFile[] {
+  const arr = [...files]
+  switch (mode) {
+    case 'added-asc':
+      return arr
+    case 'added-desc':
+      return arr.reverse()
+    case 'name-asc':
+      return arr.sort((a, b) => a.name.localeCompare(b.name))
+    case 'name-desc':
+      return arr.sort((a, b) => b.name.localeCompare(a.name))
+    case 'type':
+      return arr.sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name))
+    default:
+      return arr
+  }
+}
 
 /**
  * The notch HUD renders in its own frameless, transparent, always-on-top window
@@ -28,6 +58,7 @@ export default function NotchHud(): React.JSX.Element {
   const [menuOpen, setMenuOpen] = useState(false)
   const [projectList, setProjectList] = useState<ProjectInfo[]>([])
   const [dropActive, setDropActive] = useState(false)
+  const [sortMode, setSortMode] = useState<SortMode>('added-desc')
   // Force the files panel open briefly after a drop so the new media is
   // visible even once the pointer leaves the pill.
   const [revealFiles, setRevealFiles] = useState(false)
@@ -44,6 +75,60 @@ export default function NotchHud(): React.JSX.Element {
   useEffect(() => {
     void window.notch.getProject().then(setProject)
     return window.notch.onProject(setProject)
+  }, [])
+
+  // Pressing anywhere in the notch can make the app frontmost, which would
+  // otherwise trip the main-process activation handler and surface the editor
+  // window. Tell main we're the ones being clicked so it suppresses that — the
+  // pill only ever opens its own dropdown. Explicit "open in editor" clicks
+  // (files-panel name, app icon) still open the window via their own IPC, which
+  // shows the window directly and doesn't rely on activation. Capture phase +
+  // pointerdown so the signal lands before the OS activation propagates.
+  useEffect(() => {
+    const onDown = (): void => window.notch.notifyInteraction?.()
+    document.addEventListener('pointerdown', onDown, true)
+    return () => document.removeEventListener('pointerdown', onDown, true)
+  }, [])
+
+  // Publish the window-relative rects of every interactive [data-notch-ui]
+  // element. The main-process cursor poll hit-tests these to toggle click-through
+  // during native file drags (when no mousemove is delivered). CRUCIAL: this must
+  // run whenever the interactive DOM changes — not just on resize. The notch is a
+  // deliberately CONSTANT size, so expanding/collapsing the files pane or opening
+  // the switcher changes which regions are interactive WITHOUT any resize. If the
+  // rects aren't republished then, the poll keeps using stale geometry — which is
+  // exactly what let the (collapsed, invisible) pane keep eating clicks meant for
+  // apps behind, and made a freshly-shown pane un-clickable.
+  const publishRects = useCallback(() => {
+    window.notch.setUiRects?.(
+      Array.from(document.querySelectorAll<HTMLElement>('[data-notch-ui]'))
+        .map((n) => n.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0)
+        .map((r) => ({ x: r.left, y: r.top, width: r.width, height: r.height }))
+    )
+  }, [])
+
+  // The primary, latency-free click-through driver: hit-test the live DOM on
+  // every forwarded mousemove (the window forwards mousemove even while
+  // click-through) and tell main whether the pointer is over an interactive part
+  // of the notch. Because it reads the real DOM (respecting pointer-events:none
+  // on the idle pane) it can never go stale, so it fixes both "can't click behind
+  // the invisible pane" and "can't click in the pane" without depending on React
+  // hover state. The rect poll in main remains the fallback for native drags.
+  //
+  // We deliberately do NOT dedupe locally: main also drives interactivity from
+  // its cursor poll (for drags), and a local dedupe memory here would drift out
+  // of sync with main's actual state — leaving the window click-through right
+  // when you click a dropdown item, so the click falls through to the editor
+  // behind. Re-asserting the true state every move keeps main correct at click
+  // time; main dedupes the actual OS call, so this stays cheap.
+  useEffect(() => {
+    const onMove = (e: MouseEvent): void => {
+      const el = document.elementFromPoint(e.clientX, e.clientY)
+      window.notch.setInteractive?.(!!el?.closest('[data-notch-ui]'))
+    }
+    window.addEventListener('mousemove', onMove)
+    return () => window.removeEventListener('mousemove', onMove)
   }, [])
 
   // Keep the window fitted to its content plus a generous shadow margin. The
@@ -80,23 +165,35 @@ export default function NotchHud(): React.JSX.Element {
         lastH = height
         window.notch.resize(width, height)
       }
-      // Only the UI rects capture the mouse; everything else in the window is
-      // click-through. Published every layout pass so the main process always
-      // hit-tests against current geometry. Optional-chained so a stale preload
-      // (this API is newer than resize) can't break the resize above.
-      window.notch.setUiRects?.(
-        Array.from(document.querySelectorAll<HTMLElement>('[data-notch-ui]'))
-          .map((n) => n.getBoundingClientRect())
-          .filter((r) => r.width > 0 && r.height > 0)
-          .map((r) => ({ x: r.left, y: r.top, width: r.width, height: r.height }))
-      )
+      // Republish the interactive rects every layout pass so the drag-time cursor
+      // poll always hit-tests against current geometry.
+      publishRects()
     }
     report()
     const ro = new ResizeObserver(report)
     ro.observe(el)
     if (menuRef.current) ro.observe(menuRef.current)
-    return () => ro.disconnect()
-  }, [])
+    // The content wrapper is a fixed width, so the ResizeObserver never fires
+    // when only the *viewport* changes — which is exactly what happens when the
+    // main process grows the window from its default width to fit the content.
+    // Without this, the published UI rects stay measured against the initial
+    // (narrow) viewport, so the centered content is offset and the cursor
+    // hit-test misses the pill/panel. Re-measure on every viewport resize.
+    window.addEventListener('resize', report)
+    return () => {
+      ro.disconnect()
+      window.removeEventListener('resize', report)
+    }
+  }, [publishRects])
+
+  // Republish rects the moment the interactive DOM changes but the window size
+  // does NOT — pane expand/collapse, switcher open/close, drop-hint. These don't
+  // trip the ResizeObserver (constant window size), so without this the poll
+  // would keep hit-testing stale rects. Runs in a layout effect so it fires after
+  // the DOM (and its [data-notch-ui] attributes) has updated but before paint.
+  useLayoutEffect(() => {
+    publishRects()
+  }, [filesExpanded, menuOpen, dropActive, project, publishRects])
 
   // Close the switcher when clicking anywhere outside the pill/dropdown —
   // elsewhere in the notch window (files panel, and the shadow margins, which
@@ -206,6 +303,7 @@ export default function NotchHud(): React.JSX.Element {
   }, [])
 
   const files = project?.files ?? []
+  const sortedFiles = useMemo(() => sortFiles(files, sortMode), [files, sortMode])
 
   return (
     <div className="flex justify-center select-none">
@@ -225,13 +323,35 @@ export default function NotchHud(): React.JSX.Element {
           `shrink-0` is REQUIRED: this is a flex item, and without it the
           fixed width shrinks to the current (narrower) window, so the resize
           effect measures the shrunk width and the window never grows — leaving
-          the panel shadow clipped at the edge. `onMouseLeave` here collapses
-          the panel, so moving between the pill and the panel keeps it open. */}
+          the panel shadow clipped at the edge. Hover collapse lives on the inner
+          group below (not here), so the wide shadow margin doesn't keep the
+          panel open after the pointer has left the visible pill/panel.
+          `min-h` is the vertical counterpart to the fixed width: it reserves the
+          TALLEST state (the switcher dropdown, which is taller than the files
+          panel) at all times, so opening the switcher never grows the window.
+          A window resize is exactly what makes macOS re-clamp a non-activating
+          panel's top edge and visibly shift the pill (same root cause the
+          always-mounted panel below fixed for hover) — a constant size removes
+          it entirely. */}
       <div
         ref={contentRef}
-        className="flex w-[740px] shrink-0 flex-col items-center pt-1.5 pb-20"
-        onMouseLeave={() => setHovered(false)}
+        className="flex min-h-[480px] w-[740px] shrink-0 flex-col items-center pt-1.5 pb-20"
       >
+        {/* Hover group: hugs only the visible pill + panel so the panel
+            collapses the instant the pointer leaves them, rather than after
+            crossing the wide, invisible shadow-margin padding on the wrapper
+            above. Only `onMouseLeave` lives here (collapse); OPENING is driven
+            solely by the pill's own `onMouseEnter`. The panel is always mounted
+            and reserves its (tall) height, but is `pointer-events-none` while
+            idle — and because the notch window forwards mousemove even where
+            it's click-through, a group-level `onMouseEnter` would fire from that
+            empty reserved space below the pill and pop the pane open without the
+            pill ever being hovered. Once expanded, the panel keeps itself open
+            via its own `onMouseEnter`. */}
+        <div
+          className="flex flex-col items-center"
+          onMouseLeave={() => setHovered(false)}
+        >
         {/* The pill. Clicking it drops the project switcher down *over* the
             files panel (absolutely positioned) rather than pushing it further
             down. Fixed width: the pill never grows/shrinks with the project
@@ -334,17 +454,36 @@ export default function NotchHud(): React.JSX.Element {
         </div>
 
         {/* The panel: the current project's media, revealed on hover and kept
-            visible while the switcher dropdown is open. Only mounted while
-            expanded so the (content-fitted) window stays pill-sized otherwise. */}
-        {filesExpanded && (
-          <div data-notch-ui className="relative z-10 pt-1.5 pb-8" onMouseEnter={() => setHovered(true)}>
-            <div
-              className={cn(
-                'relative w-[540px] animate-widget-pop overflow-hidden rounded-2xl border border-white/10 bg-black/85 text-white shadow-notch-drop backdrop-blur-2xl transition-[filter] duration-150 ease-out',
-                // Dim the card in sync with the switcher dropping down over it.
-                menuOpen && 'brightness-[0.55]'
-              )}
-            >
+            visible while the switcher dropdown is open. Always mounted (its
+            visibility is toggled with opacity, not mount/unmount) so it
+            permanently reserves its height in the window. That keeps the notch
+            window a CONSTANT size across hover — hovering the pill never triggers
+            an OS window resize, which on some menu-bar/notch configurations would
+            reposition the whole window and make the pill appear to shift. The
+            reserved space is transparent and click-through when idle (no
+            `data-notch-ui`, `pointer-events-none`), so it stays invisible and
+            never eats clicks meant for apps behind. */}
+        <div
+          data-notch-ui={filesExpanded ? '' : undefined}
+          aria-hidden={!filesExpanded}
+          className={cn(
+            'relative z-10 pt-1.5 pb-2 transition-[opacity,transform] duration-150 ease-out',
+            filesExpanded ? 'opacity-100' : 'pointer-events-none translate-y-1 opacity-0'
+          )}
+          onMouseEnter={() => setHovered(true)}
+        >
+          <div
+            className={cn(
+              // No overflow-hidden: the sort dropdown menu opens downward from the
+              // header and must be able to escape the card (which can be shorter
+              // than the menu when there are few files). Children that need
+              // clipping to the rounded corners handle it themselves (the drop
+              // hint below is rounded to match).
+              'relative w-[540px] rounded-2xl border border-white/10 bg-black/85 text-white shadow-notch-drop backdrop-blur-2xl transition-[filter] duration-150 ease-out',
+              // Dim the card in sync with the switcher dropping down over it.
+              menuOpen && 'brightness-[0.55]'
+            )}
+          >
               <div className="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-1">
                 {project ? (
                   <button
@@ -358,9 +497,7 @@ export default function NotchHud(): React.JSX.Element {
                 ) : (
                   <span className="truncate text-[12px] font-semibold">No project open</span>
                 )}
-                <span className="shrink-0 text-[10px] tracking-[0.06em] text-white/40 uppercase">
-                  {files.length} {files.length === 1 ? 'file' : 'files'}
-                </span>
+                {files.length > 0 && <SortDropdown value={sortMode} onChange={setSortMode} />}
               </div>
 
               {files.length === 0 ? (
@@ -373,7 +510,7 @@ export default function NotchHud(): React.JSX.Element {
                 /* One row tall, then scroll: 4 (pt) + ~117 (card) + 12 (pb) ends
                    just before the second row's thumbnails start. */
                 <div className="grid max-h-[133px] grid-cols-3 gap-2 overflow-y-auto px-3 pt-1 pb-3">
-                  {files.map((file) => (
+                  {sortedFiles.map((file) => (
                     <FileCard key={file.id} file={file} onOpen={() => openProject(project!.folder)} />
                   ))}
                 </div>
@@ -382,7 +519,7 @@ export default function NotchHud(): React.JSX.Element {
               {/* Drop hint: darkens the pane while a file drag hovers the notch. */}
               <div
                 className={cn(
-                  'pointer-events-none absolute inset-0 flex items-center justify-center bg-black/70 transition-opacity duration-150',
+                  'pointer-events-none absolute inset-0 flex items-center justify-center rounded-2xl bg-black/70 transition-opacity duration-150',
                   dropActive ? 'opacity-100' : 'opacity-0'
                 )}
                 aria-hidden={!dropActive}
@@ -396,7 +533,7 @@ export default function NotchHud(): React.JSX.Element {
               </div>
             </div>
           </div>
-        )}
+        </div>
       </div>
     </div>
   )
@@ -445,7 +582,87 @@ function FileCard({ file, onOpen }: { file: NotchFile; onOpen: () => void }): Re
           </span>
         )}
       </div>
-      <span className="truncate text-[10.5px] text-white/70 group-hover:text-white">{file.name}</span>
+      <span className="flex min-w-0 items-center gap-1 text-[10.5px] text-white/70 group-hover:text-white">
+        <span className="shrink-0 text-white/45 group-hover:text-white/70 [&>svg]:block">
+          <FileTypeIcon kind={file.kind} />
+        </span>
+        <span className="truncate">{file.name}</span>
+      </span>
     </button>
   )
+}
+
+/** Files-panel sort picker, styled to match the notch pill / project switcher. */
+function SortDropdown({
+  value,
+  onChange
+}: {
+  value: SortMode
+  onChange: (v: SortMode) => void
+}): React.JSX.Element {
+  const [open, setOpen] = useState(false)
+  const ref = useRef<HTMLDivElement>(null)
+  const current = SORT_OPTIONS.find((o) => o.value === value) ?? SORT_OPTIONS[0]
+
+  useEffect(() => {
+    if (!open) return
+    const onDown = (e: PointerEvent): void => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false)
+    }
+    document.addEventListener('pointerdown', onDown)
+    return () => document.removeEventListener('pointerdown', onDown)
+  }, [open])
+
+  return (
+    <div ref={ref} data-notch-ui className="relative z-30 shrink-0">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+        title="Sort files"
+        className={cn(
+          'flex cursor-pointer items-center gap-1 rounded-[10px] border border-white/10 py-1 pr-1.5 pl-2 text-[10px] font-medium tracking-[0.04em] text-white/60 uppercase shadow-notch-pop backdrop-blur-xl transition-colors',
+          open ? 'bg-black/95 text-white/85' : 'bg-black/85 hover:bg-black/95 hover:text-white/85'
+        )}
+      >
+        <span className="whitespace-nowrap">{current.label}</span>
+        <span
+          className={cn('text-white/40 transition-transform duration-150 ease-out [&>svg]:block', open && 'rotate-180')}
+        >
+          <ChevronDownIcon size={10} />
+        </span>
+      </button>
+      {open && (
+        <div
+          data-notch-ui
+          className="absolute top-full right-0 mt-1 w-max min-w-[128px] rounded-xl border border-white/10 bg-black/90 p-1 shadow-notch-drop backdrop-blur-xl"
+        >
+          {SORT_OPTIONS.map((o) => (
+            <button
+              key={o.value}
+              type="button"
+              onClick={() => {
+                onChange(o.value)
+                setOpen(false)
+              }}
+              className={cn(
+                'flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-2 py-1 text-left text-[11px] transition-colors hover:bg-white/[0.08]',
+                o.value === value ? 'font-semibold text-white' : 'text-white/70'
+              )}
+            >
+              <span>{o.label}</span>
+              {o.value === value && <span className="text-accent">✓</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/** Small glyph indicating a file's media type, shown before its name. */
+function FileTypeIcon({ kind }: { kind: AssetKind }): React.JSX.Element {
+  if (kind === 'image') return <ImageIcon size={11} />
+  if (kind === 'recording') return <RecordIcon size={11} />
+  return <FilmIcon size={11} />
 }

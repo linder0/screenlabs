@@ -1,5 +1,6 @@
 import type { RawEvent, SourceCrop } from '@shared/types'
 import { normalizeSourceCrop } from './crop'
+import type { KeystrokeDisplay } from './keystrokes'
 
 export type AspectId = 'source' | '16:9' | '9:16' | '1:1' | '4:3'
 
@@ -24,6 +25,8 @@ export interface StyleSettings {
   cursorSize: number
   /** Draw the synthetic cursor at all. */
   showCursor: boolean
+  /** Draw recorded keystrokes as an overlay pill. */
+  showKeystrokes: boolean
   /** Silence the microphone companion track in preview + export. */
   muteMic: boolean
   /** Silence recorded system audio in preview + export. */
@@ -44,6 +47,7 @@ export const DEFAULT_STYLE: StyleSettings = {
   zoomIntensity: 0.6,
   cursorSize: 1.4,
   showCursor: true,
+  showKeystrokes: true,
   muteMic: false,
   muteSystem: false,
   webcamEnabled: true,
@@ -131,6 +135,8 @@ export interface SceneFrame {
   camera: CameraState
   cursor: { x: number; y: number; visible: boolean; pressed: boolean }
   ripples: Ripple[]
+  /** Keystroke overlay to display, or null when nothing was recently typed. */
+  keystrokes: KeystrokeDisplay | null
 }
 
 export interface ProjectInputs {

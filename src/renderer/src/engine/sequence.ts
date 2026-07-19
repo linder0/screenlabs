@@ -2,6 +2,7 @@ import type { ClipDoc, LoadedAsset, OverlayTransform, TrackDoc } from '@shared/t
 import { analyzeEvents, type AttentionSegment } from './analyzer'
 import { planCameraFromRegions, type CameraPlan } from './camera'
 import { buildCursorTrack, type CursorTrack } from './cursor'
+import { buildKeystrokeTrack, type KeystrokeTrack } from './keystrokes'
 import type { SceneFrame, ZoomRegion } from './types'
 
 /**
@@ -17,13 +18,15 @@ export const DEFAULT_OVERLAY_TRANSFORM: OverlayTransform = { cx: 0.5, cy: 0.5, s
 export interface AssetAnalysis {
   segments: AttentionSegment[]
   cursor: CursorTrack
+  keystrokes: KeystrokeTrack
 }
 
 export function analyzeAsset(asset: LoadedAsset): AssetAnalysis | null {
   if (asset.kind !== 'recording' || asset.events.length === 0) return null
   return {
     segments: analyzeEvents(asset.events, asset.durationSec),
-    cursor: buildCursorTrack(asset.events, asset.durationSec)
+    cursor: buildCursorTrack(asset.events, asset.durationSec),
+    keystrokes: buildKeystrokeTrack(asset.events)
   }
 }
 
@@ -36,6 +39,7 @@ export interface ClipRuntime {
   durationSec: number
   camera: CameraPlan
   cursor: CursorTrack | null
+  keystrokes: KeystrokeTrack | null
 }
 
 export interface ClipHit {
@@ -80,7 +84,8 @@ export interface Sequence {
 const EMPTY_FRAME: SceneFrame = {
   camera: { cx: 0.5, cy: 0.5, zoom: 1 },
   cursor: { x: 0.5, y: 0.5, visible: false, pressed: false },
-  ripples: []
+  ripples: [],
+  keystrokes: null
 }
 
 /** Zoom regions relevant to a clip's trimmed window (kept in source time). */
@@ -114,7 +119,8 @@ export function buildSequence(
       durationSec,
       // The camera plans over source time; outSec bounds the zoom-out check.
       camera: planCameraFromRegions(clipZooms(doc), doc.outSec),
-      cursor: analyses.get(doc.assetId)?.cursor ?? null
+      cursor: analyses.get(doc.assetId)?.cursor ?? null,
+      keystrokes: analyses.get(doc.assetId)?.keystrokes ?? null
     })
     offset += durationSec
   }
@@ -181,14 +187,21 @@ export function buildSequence(
       if (!hit) return EMPTY_FRAME
       const { clip, sourceT } = hit
       const camera = clip.camera.evaluate(sourceT)
+      const keystrokes = clip.keystrokes?.at(sourceT) ?? null
       if (!clip.cursor || !clip.cursor.hasData) {
-        return { camera, cursor: { x: 0.5, y: 0.5, visible: false, pressed: false }, ripples: [] }
+        return {
+          camera,
+          cursor: { x: 0.5, y: 0.5, visible: false, pressed: false },
+          ripples: [],
+          keystrokes
+        }
       }
       const pos = clip.cursor.position(sourceT)
       return {
         camera,
         cursor: { x: pos.x, y: pos.y, visible: true, pressed: clip.cursor.pressed(sourceT) },
-        ripples: clip.cursor.ripples(sourceT)
+        ripples: clip.cursor.ripples(sourceT),
+        keystrokes
       }
     }
   }

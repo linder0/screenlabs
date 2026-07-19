@@ -81,6 +81,28 @@ export function splitTrackAt(track: TrackDoc, t: number, clipId?: string): Track
   return clips === track.clips ? track : { ...track, clips }
 }
 
+/** Insert clips at global time `t` on a ripple track: the timeline is split
+ * at `t` (when it falls mid-clip), then the clips land as a contiguous run at
+ * the boundary nearest `t`, pushing everything after them later
+ * (paste-insert semantics). */
+export function insertClipsAt(clips: ClipDoc[], inserted: ClipDoc[], t: number): ClipDoc[] {
+  if (inserted.length === 0) return clips
+  const split = splitAt(clips, t)
+  const bounds = [...clipOffsets(split), totalDuration(split)]
+  let index = 0
+  for (let i = 1; i < bounds.length; i++) {
+    if (Math.abs(bounds[i] - t) < Math.abs(bounds[index] - t)) index = i
+  }
+  const next = [...split]
+  next.splice(index, 0, ...inserted)
+  return next
+}
+
+/** Single-clip convenience over `insertClipsAt`. */
+export function insertClipAt(clips: ClipDoc[], clip: ClipDoc, t: number): ClipDoc[] {
+  return insertClipsAt(clips, [clip], t)
+}
+
 /** Remove the global time range [start, end] from the timeline. */
 export function cutRange(clips: ClipDoc[], start: number, end: number): ClipDoc[] {
   if (end - start <= 0.01) return clips

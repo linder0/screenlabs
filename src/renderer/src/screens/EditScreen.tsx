@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type {
   AssetKind,
-  AssetRef,
   ClipDoc,
   LoadedAsset,
   MediaFolder,
@@ -13,29 +12,17 @@ import type {
   ZoomRegionDoc
 } from '@shared/types'
 import { segmentsToRegions, zoomLevelForIntensity } from '@/engine/camera'
-import { fillBackground } from '@/engine/backgrounds'
-import {
-  drawOverlays,
-  drawScene,
-  drawSourceCropEditor,
-  overlayRect,
-  type OverlayDraw,
-  type WebcamOverlay
-} from '@/engine/compositor'
-import { isFullSourceCrop, normalizeSourceCrop } from '@/engine/crop'
+import { isFullSourceCrop } from '@/engine/crop'
 import {
   clipDuration,
   clipOffsets,
   cutRange,
-  moveClip,
   moveClipOnTrack,
-  MIN_CLIP_LEN,
   splitTrackAt,
   trimClipOnTrack,
   trackAcceptsKind
 } from '@/engine/edits'
 import { exportMp4 } from '@/engine/exporter'
-import { canvasPointToVideo, computeCardLayout } from '@/engine/layout'
 import {
   analyzeAsset,
   buildSequence,
@@ -44,68 +31,42 @@ import {
   type Sequence
 } from '@/engine/sequence'
 import { outputDimensions, styleFromDoc, type StyleSettings, type ZoomRegion } from '@/engine/types'
-import { formatTime } from '@/util/format'
 import { useAi, type AiOp } from '@/util/useAi'
 import { useHistory } from '@/util/useHistory'
 import { useMediaPool } from '@/util/useMediaPool'
-import { ScissorsIcon, TrashIcon } from '@/components/icons'
-import { Button, Modal, ProgressBar, RangeInput, Spinner } from '@/ui'
+import { Button, Modal, ProgressBar } from '@/ui'
 import EditorHeader from './EditorHeader'
-import FilePreview from './FilePreview'
 import Inspector, { InspectorTabs, type TabId } from './inspector/Inspector'
 import MediaPanel from './MediaPanel'
-import PreviewToolbar from './PreviewToolbar'
-import Timeline, { type TimelineTrack } from './timeline/Timeline'
+import { type TimelineTrack } from './timeline/Timeline'
 import type { TimelineClip } from './timeline/ClipsLane'
-
-/** Preview renders at a capped size; export always uses full output resolution. */
-const PREVIEW_MAX_W = 1400
-const PREVIEW_MAX_H = 760
-/** The preview column never gives up more than this to the side panels. */
-const PREVIEW_MIN_COL_W = 460
-const TIMELINE_MIN_HEIGHT = 160
-/** Overlay rows are 40px tall with a 6px gap between timeline rows. */
-const TIMELINE_OVERLAY_ROW_HEIGHT = 46
-/** Default clip length for still images dropped on the timeline. */
-const IMAGE_CLIP_SEC = 4
-
-type ExportState = { phase: 'idle' } | { phase: 'running'; progress: number } | { phase: 'done'; path: string }
-
-/** The undoable editor document: everything a user edit can change. */
-interface EditorDoc {
-  style: StyleSettings
-  tracks: TrackDoc[]
-}
-
-const newClipId = (): string => `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-const newTrackId = (): string => `track-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
-
-const mainOf = (tracks: TrackDoc[]): TrackDoc => tracks.find((t) => t.kind === 'main') ?? tracks[0]
-
-const allClips = (tracks: TrackDoc[]): ClipDoc[] => tracks.flatMap((t) => t.clips)
-
-/** Zooms are addressed globally as clipId::zoomId (split clips share zoom ids). */
-const zoomGid = (clipId: string, zoomId: string): string => `${clipId}::${zoomId}`
-const parseZoomGid = (g: string): [string, string] => {
-  const i = g.indexOf('::')
-  return [g.slice(0, i), g.slice(i + 2)]
-}
-
-const toRef = (a: LoadedAsset): AssetRef => ({
-  id: a.id,
-  kind: a.kind,
-  name: a.name,
-  folderId: a.folderId,
-  source: a.source,
-  storage: a.storage,
-  captureId: a.captureId,
-  width: a.width,
-  height: a.height,
-  durationSec: a.durationSec,
-  hasAudio: a.hasAudio
-})
-
-const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
+import {
+  collectClips,
+  planDuplicate,
+  planPaste,
+  type ClipClipboardPayload
+} from '@/engine/clipboard'
+import { reduceAiOps } from './editor/aiOps'
+import { probeAsset } from './editor/probeAsset'
+import PreviewPane from './editor/PreviewPane'
+import TimelinePane from './editor/TimelinePane'
+import {
+  allClips,
+  clamp,
+  FRAME_STEP_SEC,
+  IMAGE_CLIP_SEC,
+  mainOf,
+  newClipId,
+  newTrackId,
+  parseZoomGid,
+  toRef,
+  zoomGid,
+  type EditorDoc,
+  type ExportState
+} from './editor/model'
+import { useCanvasInteractions } from './editor/useCanvasInteractions'
+import { usePanelLayout } from './editor/usePanelLayout'
+import { usePlaybackEngine } from './editor/usePlaybackEngine'
 
 export default function EditScreen({
   project,
@@ -116,26 +77,26 @@ export default function EditScreen({
 }): React.JSX.Element {
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const previewHostRef = useRef<HTMLDivElement>(null)
-  const [previewBounds, setPreviewBounds] = useState({ width: 0, height: 0 })
   const [previewCursor, setPreviewCursor] = useState('default')
   // When paused, the canvas only needs redrawing after a change (scrub, seek,
   // style edit) — this flag avoids burning a full-res redraw every frame at idle.
   const dirtyRef = useRef(true)
-  const [playing, setPlaying] = useState(false)
-  const playingRef = useRef(false)
-  const [time, setTime] = useState(0)
-  const timeRef = useRef(0)
-  // Wall-clock base for image clips (they have no media clock to follow).
-  const wallBaseRef = useRef<{ wall: number; t: number } | null>(null)
   const [exportState, setExportState] = useState<ExportState>({ phase: 'idle' })
   const [previewMode, setPreviewMode] = useState<'project' | 'file'>('project')
   const previewModeRef = useRef(previewMode)
   previewModeRef.current = previewMode
   const [focusedAssetId, setFocusedAssetId] = useState<string | null>(null)
   const [selectedZoomId, setSelectedZoomId] = useState<string | null>(null)
-  const [selectedClipId, setSelectedClipId] = useState<string | null>(null)
+  // Clip selection supports multiple clips (shift/⌘-click, marquee). The last
+  // entry is the "primary" clip driving single-clip UI (inspector, split).
+  const [selectedClipIds, setSelectedClipIds] = useState<string[]>([])
+  const selectedClipIdsRef = useRef<string[]>([])
+  selectedClipIdsRef.current = selectedClipIds
+  const selectedClipId = selectedClipIds.length > 0 ? selectedClipIds[selectedClipIds.length - 1] : null
   const selectedClipIdRef = useRef<string | null>(null)
   selectedClipIdRef.current = selectedClipId
+  /** Single-select convenience used by most existing call sites. */
+  const setSelectedClipId = useCallback((id: string | null): void => setSelectedClipIds(id ? [id] : []), [])
   const [cropModeClipId, setCropModeClipId] = useState<string | null>(null)
   const cropModeClipIdRef = useRef<string | null>(null)
   cropModeClipIdRef.current = cropModeClipId
@@ -144,99 +105,23 @@ export default function EditScreen({
   screenCropModeRef.current = screenCropMode
   const screenCropDraftRef = useRef<SourceCrop | null>(null)
   const [inspectorTab, setInspectorTab] = useState<TabId>('background')
+  // Fullscreen preview: the canvas expands to cover the whole editor window
+  // (over the panels + timeline). Exited via Esc or the on-canvas control.
+  const [previewFullscreen, setPreviewFullscreen] = useState(false)
+  const previewFullscreenRef = useRef(previewFullscreen)
+  previewFullscreenRef.current = previewFullscreen
   const [timelineZoom, setTimelineZoom] = useState(1)
-  const [mediaPanelWidth, setMediaPanelWidth] = useState(260)
-  const mediaPanelWidthRef = useRef(mediaPanelWidth)
-  mediaPanelWidthRef.current = mediaPanelWidth
-  const [inspectorWidth, setInspectorWidth] = useState(420)
-  const inspectorWidthRef = useRef(inspectorWidth)
-  inspectorWidthRef.current = inspectorWidth
-  const [timelineHeight, setTimelineHeight] = useState(220)
-  const timelineContentHeightRef = useRef(TIMELINE_MIN_HEIGHT)
-
-  // Both side panels are independently resizable. Pointer capture keeps the
-  // drag active while crossing the preview canvas.
-  const resizeRef = useRef<{ panel: 'left' | 'right'; startX: number; startW: number } | null>(null)
-  const startPanelResize = useCallback(
-    (panel: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>): void => {
-      e.preventDefault()
-      resizeRef.current = {
-        panel,
-        startX: e.clientX,
-        startW: panel === 'left' ? mediaPanelWidthRef.current : inspectorWidthRef.current
-      }
-      e.currentTarget.setPointerCapture(e.pointerId)
-      document.body.style.userSelect = 'none'
-      document.body.style.cursor = 'col-resize'
-    },
-    []
-  )
-  const onPanelResizeMove = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
-    const r = resizeRef.current
-    if (!r) return
-    const delta = e.clientX - r.startX
-    // Neither panel may push the preview column below its minimum width.
-    const budget = window.innerWidth - PREVIEW_MIN_COL_W
-    if (r.panel === 'left') {
-      setMediaPanelWidth(clamp(r.startW + delta, 220, Math.min(440, budget - inspectorWidthRef.current)))
-    } else {
-      setInspectorWidth(clamp(r.startW - delta, 320, Math.min(720, budget - mediaPanelWidthRef.current)))
-    }
-  }, [])
-  const endPanelResize = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
-    if (!resizeRef.current) return
-    resizeRef.current = null
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId)
-    } catch {
-      // Capture may already be gone; ignore.
-    }
-    document.body.style.userSelect = ''
-    document.body.style.cursor = ''
-  }, [])
-
-  // When the window shrinks, squeeze the side panels back down so the preview
-  // column never collapses and the toolbar/canvas never overlap the panels.
-  useEffect(() => {
-    const fit = (): void => {
-      const budget = window.innerWidth - PREVIEW_MIN_COL_W
-      setInspectorWidth((w) => clamp(w, 320, Math.max(320, budget - mediaPanelWidthRef.current)))
-      setMediaPanelWidth((w) => clamp(w, 220, Math.max(220, budget - inspectorWidthRef.current)))
-    }
-    fit()
-    window.addEventListener('resize', fit)
-    return () => window.removeEventListener('resize', fit)
-  }, [])
-
-  const timelineResizeRef = useRef<{ startY: number; startH: number } | null>(null)
-  const startTimelineResize = useCallback(
-    (e: React.PointerEvent<HTMLDivElement>): void => {
-      e.preventDefault()
-      timelineResizeRef.current = { startY: e.clientY, startH: timelineHeight }
-      e.currentTarget.setPointerCapture(e.pointerId)
-      document.body.style.userSelect = 'none'
-      document.body.style.cursor = 'row-resize'
-    },
-    [timelineHeight]
-  )
-  const onTimelineResizeMove = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
-    const r = timelineResizeRef.current
-    if (!r) return
-    const viewportMax = Math.max(TIMELINE_MIN_HEIGHT, window.innerHeight - 260)
-    const maxHeight = Math.min(viewportMax, timelineContentHeightRef.current)
-    setTimelineHeight(clamp(r.startH + (r.startY - e.clientY), TIMELINE_MIN_HEIGHT, maxHeight))
-  }, [])
-  const endTimelineResize = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
-    if (!timelineResizeRef.current) return
-    timelineResizeRef.current = null
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId)
-    } catch {
-      // Capture may already be gone; ignore.
-    }
-    document.body.style.userSelect = ''
-    document.body.style.cursor = ''
-  }, [])
+  const {
+    mediaPanelWidth,
+    inspectorWidth,
+    timelineHeight,
+    startPanelResize,
+    onPanelResizeMove,
+    endPanelResize,
+    startTimelineResize,
+    onTimelineResizeMove,
+    endTimelineResize
+  } = usePanelLayout()
 
   // Assets live outside the undo history (they're additive); the persisted doc
   // is recomposed from them on every save.
@@ -278,12 +163,6 @@ export default function EditScreen({
 
   const { present: doc, update: updateDoc, undo, redo, canUndo, canRedo } = useHistory<EditorDoc>(initialDoc)
   const { style, tracks } = doc
-  const timelineContentHeight =
-    TIMELINE_MIN_HEIGHT + tracks.filter((track) => track.kind === 'overlay').length * TIMELINE_OVERLAY_ROW_HEIGHT
-  timelineContentHeightRef.current = timelineContentHeight
-  useEffect(() => {
-    setTimelineHeight((current) => Math.min(current, timelineContentHeight))
-  }, [timelineContentHeight])
   const docRef = useRef(doc)
   docRef.current = doc
   const styleRef = useRef(style)
@@ -369,291 +248,35 @@ export default function EditScreen({
   useEffect(() => () => window.notch.update(null), [])
 
   // --- Playback --------------------------------------------------------------
-
-  const setPlayingBoth = useCallback((p: boolean): void => {
-    playingRef.current = p
-    setPlaying(p)
-  }, [])
-
-  /** Route audio and seek/park every pooled element for global time t.
-   * Both the main clip and any active overlay clips get synced elements. */
-  const syncToTime = useCallback(
-    (t: number, andPlay: boolean): void => {
-      const seq = sequenceRef.current
-      const hit = seq.clipAt(t)
-      // assetId -> playback intent at t. Main wins if an asset appears twice.
-      const active = new Map<string, { sourceT: number; volume: number; muted: boolean; isMain: boolean }>()
-      for (const { overlay, sourceT } of seq.overlaysAt(t)) {
-        active.set(overlay.asset.id, {
-          sourceT,
-          volume: clamp(overlay.doc.volume ?? 1, 0, 1),
-          muted: overlay.track.muted || !overlay.asset.hasAudio,
-          isMain: false
-        })
-      }
-      if (hit) {
-        active.set(hit.clip.asset.id, {
-          sourceT: hit.sourceT,
-          volume: clamp(hit.clip.doc.volume ?? 1, 0, 1),
-          muted: !hit.clip.asset.hasAudio || styleRef.current.muteSystem || seq.mainMuted,
-          isMain: true
-        })
-      }
-
-      for (const pooled of pool.all()) {
-        const intent = active.get(pooled.asset.id)
-        if (!intent) {
-          for (const el of [pooled.video, pooled.mic, pooled.camera]) {
-            if (el && !el.paused) el.pause()
-          }
-          continue
-        }
-        if (pooled.video) {
-          pooled.video.muted = intent.muted
-          pooled.video.volume = intent.volume
-        }
-        if (pooled.mic) {
-          pooled.mic.muted = !intent.isMain || styleRef.current.muteMic || seq.mainMuted
-          pooled.mic.volume = intent.volume
-        }
-        // Companion tracks only follow the main clip.
-        const els = intent.isMain ? [pooled.video, pooled.mic, pooled.camera] : [pooled.video]
-        for (const el of els) {
-          if (!el) continue
-          if (Math.abs(el.currentTime - intent.sourceT) > 0.05) {
-            try {
-              el.currentTime = intent.sourceT
-            } catch {
-              // Not seekable yet; the seeked handler will redraw once it is.
-            }
-          }
-          if (andPlay) void el.play().catch(() => {})
-        }
-        if (!intent.isMain && !andPlay) {
-          for (const el of [pooled.mic, pooled.camera]) {
-            if (el && !el.paused) el.pause()
-          }
-        }
-      }
-
-      // No main media clock at t (image clip, or past the main track's end):
-      // playback advances on the wall clock instead.
-      wallBaseRef.current = andPlay && (!hit || !pool.get(hit.clip.asset.id)?.video)
-        ? { wall: performance.now(), t }
-        : null
-      dirtyRef.current = true
-    },
-    [pool]
-  )
-
-  const scrub = useCallback(
-    (t: number): void => {
-      const clamped = clamp(t, 0, sequenceRef.current.durationSec)
-      timeRef.current = clamped
-      setTime(clamped)
-      syncToTime(clamped, playingRef.current)
-    },
-    [syncToTime]
-  )
-
-  const togglePlay = useCallback((): void => {
-    if (sequenceRef.current.durationSec <= 0) return
-    if (playingRef.current) {
-      setPlayingBoth(false)
-      syncToTime(timeRef.current, false)
-      return
-    }
-    let t = timeRef.current
-    if (t >= sequenceRef.current.durationSec - 0.05) t = 0
-    timeRef.current = t
-    setTime(t)
-    setPlayingBoth(true)
-    syncToTime(t, true)
-  }, [setPlayingBoth, syncToTime])
-
-  // Render loop: advance global time from the active clip's media clock (or
-  // wall clock for images), hop across clip boundaries, and draw dirty frames.
-  useEffect(() => {
-    let raf = 0
-    const drawFrame = (ctx: CanvasRenderingContext2D, canvas: HTMLCanvasElement): void => {
-      const t = clamp(timeRef.current, 0, sequence.durationSec)
-      const hit = sequence.mainHidden ? null : sequence.clipAt(t)
-      const pooled = hit ? pool.get(hit.clip.asset.id) : undefined
-      const ready = hit ? pool.readyIds.has(hit.clip.asset.id) : false
-      const source = ready ? (pooled?.video ?? pooled?.image) : undefined
-
-      // Overlay-track clips active at t (kept seeked while paused).
-      const overlayDraws: OverlayDraw[] = []
-      const theme = getComputedStyle(document.documentElement)
-      const selectionColor = theme.getPropertyValue('--color-fg').trim() || '#f2f2ec'
-      const selectionHandleOutline = theme.getPropertyValue('--color-bg').trim() || '#0a0a09'
-      for (const { overlay, sourceT } of sequence.overlaysAt(t)) {
-        const oPooled = pool.get(overlay.asset.id)
-        if (!oPooled || !pool.readyIds.has(overlay.asset.id)) continue
-        const oSource = oPooled.video ?? oPooled.image
-        if (!oSource) continue
-        if (oPooled.video && !playingRef.current && Math.abs(oPooled.video.currentTime - sourceT) > 0.1) {
-          try {
-            oPooled.video.currentTime = sourceT
-          } catch {
-            // Not seekable yet.
-          }
-        }
-        overlayDraws.push({
-          source: oSource,
-          sourceWidth: overlay.asset.width,
-          sourceHeight: overlay.asset.height,
-          ...overlay.transform,
-          selected: overlay.doc.id === selectedClipIdRef.current,
-          cropEditing: overlay.doc.id === cropModeClipIdRef.current,
-          selectionColor,
-          selectionHandleOutline
-        })
-      }
-
-      if (!hit || !source) {
-        fillBackground(ctx, canvas.width, canvas.height, styleRef.current.background)
-        drawOverlays(ctx, overlayDraws, canvas.width, canvas.height)
-        return
-      }
-      if (screenCropModeRef.current) {
-        const crop = normalizeSourceCrop(screenCropDraftRef.current ?? styleRef.current.crop)
-        const cropEditorStyle = { ...styleRef.current, crop: undefined }
-        const cropEditorFrame = {
-          ...sequence.evaluate(t),
-          camera: { cx: 0.5, cy: 0.5, zoom: 1 },
-          cursor: { x: 0.5, y: 0.5, visible: false, pressed: false },
-          ripples: []
-        }
-        drawScene(
-          ctx,
-          source,
-          cropEditorFrame,
-          cropEditorStyle,
-          canvas.width,
-          canvas.height,
-          hit.clip.asset.width,
-          hit.clip.asset.height
-        )
-        const layout = computeCardLayout({
-          style: cropEditorStyle,
-          camera: cropEditorFrame.camera,
-          canvasWidth: canvas.width,
-          canvasHeight: canvas.height,
-          videoWidth: hit.clip.asset.width,
-          videoHeight: hit.clip.asset.height
-        })
-        drawSourceCropEditor(
-          ctx,
-          layout,
-          crop,
-          canvas.width,
-          canvas.height,
-          selectionColor,
-          selectionHandleOutline
-        )
-        return
-      }
-      let webcam: WebcamOverlay | null = null
-      if (styleRef.current.webcamEnabled && pooled?.camera) {
-        const cam = pooled.camera
-        if (!playingRef.current && Math.abs(cam.currentTime - hit.sourceT) > 0.1) {
-          try {
-            cam.currentTime = hit.sourceT
-          } catch {
-            // Not seekable yet.
-          }
-        }
-        if (cam.readyState >= 2 && cam.videoWidth > 0) {
-          webcam = { source: cam, sourceWidth: cam.videoWidth, sourceHeight: cam.videoHeight }
-        }
-      }
-      drawScene(
-        ctx,
-        source,
-        sequence.evaluate(t),
-        styleRef.current,
-        canvas.width,
-        canvas.height,
-        hit.clip.asset.width,
-        hit.clip.asset.height,
-        webcam,
-        overlayDraws
-      )
-    }
-
-    const loop = (): void => {
-      const canvas = canvasRef.current
-      const ctx = canvas?.getContext('2d')
-      if (playingRef.current) {
-        const hit = sequence.clipAt(timeRef.current)
-        if (!hit) {
-          // Past the main track's end: overlays may extend further, so keep
-          // advancing on the wall clock until the sequence truly ends.
-          if (wallBaseRef.current && timeRef.current < sequence.durationSec - 1 / 120) {
-            timeRef.current = Math.min(
-              sequence.durationSec,
-              (performance.now() - wallBaseRef.current.wall) / 1000 + wallBaseRef.current.t
-            )
-            setTime(timeRef.current)
-          } else {
-            timeRef.current = Math.min(timeRef.current, sequence.durationSec)
-            setPlayingBoth(false)
-            syncToTime(timeRef.current, false)
-            setTime(timeRef.current)
-          }
-        } else {
-          const pooled = pool.get(hit.clip.asset.id)
-          let localT: number
-          if (pooled?.video) {
-            // While a seek is in flight, currentTime still reports the old
-            // position — using it would falsely trip the boundary check.
-            localT = pooled.video.seeking
-              ? hit.localT
-              : pooled.video.currentTime - hit.clip.doc.inSec
-          } else if (wallBaseRef.current) {
-            localT = (performance.now() - wallBaseRef.current.wall) / 1000 + wallBaseRef.current.t - hit.clip.offsetSec
-          } else {
-            localT = hit.localT
-          }
-          const ended = pooled?.video?.ended ?? false
-          if ((localT >= hit.clip.durationSec - 1 / 120 && !pooled?.video?.seeking) || ended) {
-            const idx = sequence.clips.indexOf(hit.clip)
-            const next = sequence.clips[idx + 1]
-            if (next) {
-              timeRef.current = next.offsetSec + 0.0001
-              syncToTime(timeRef.current, true)
-            } else if (sequence.durationSec > hit.clip.offsetSec + hit.clip.durationSec + 1 / 60) {
-              // Overlays extend past the last main clip; continue on wall clock.
-              timeRef.current = hit.clip.offsetSec + hit.clip.durationSec + 0.0001
-              syncToTime(timeRef.current, true)
-            } else {
-              timeRef.current = sequence.durationSec
-              setPlayingBoth(false)
-              syncToTime(timeRef.current, false)
-            }
-          } else {
-            timeRef.current = hit.clip.offsetSec + Math.max(0, localT)
-          }
-          setTime(timeRef.current)
-        }
-        dirtyRef.current = true
-      }
-      if (canvas && ctx && dirtyRef.current) {
-        drawFrame(ctx, canvas)
-        dirtyRef.current = false
-      }
-      raf = requestAnimationFrame(loop)
-    }
-    dirtyRef.current = true
-    raf = requestAnimationFrame(loop)
-    return () => cancelAnimationFrame(raf)
-  }, [sequence, style, pool, pool.readyIds, mediaReady, setPlayingBoth, syncToTime])
-
-  // Re-route audio when mutes/volumes/tracks change mid-session.
-  useEffect(() => {
-    syncToTime(timeRef.current, playingRef.current)
-  }, [style.muteMic, style.muteSystem, tracks, syncToTime])
+  // The clock, audio routing, and rAF render loop live in usePlaybackEngine;
+  // the frame compositor reads preview state (selection, crop) via the refs
+  // passed in below.
+  const {
+    playing,
+    time,
+    timeRef,
+    playingRef,
+    setPlaying: setPlayingBoth,
+    syncToTime,
+    scrub,
+    togglePlay,
+    stepTo,
+    seekToEdge
+  } = usePlaybackEngine({
+    sequence,
+    sequenceRef,
+    pool,
+    mediaReady,
+    style,
+    tracks,
+    styleRef,
+    canvasRef,
+    dirtyRef,
+    selectedClipIdsRef,
+    cropModeClipIdRef,
+    screenCropModeRef,
+    screenCropDraftRef
+  })
 
   // --- Zoom editing (global time <-> per-clip source time) --------------------
 
@@ -809,12 +432,88 @@ export default function EditScreen({
     })
   }, [updateTracks])
 
-  const removeSelectedClip = useCallback((): void => {
-    setSelectedClipId((id) => {
-      if (id) updateTracks((ts) => ts.map((t) => ({ ...t, clips: t.clips.filter((c) => c.id !== id) })))
-      return null
-    })
+  const removeSelectedClips = useCallback((): void => {
+    const ids = new Set(selectedClipIdsRef.current)
+    if (ids.size === 0) return
+    updateTracks((ts) => ts.map((t) => ({ ...t, clips: t.clips.filter((c) => !ids.has(c.id)) })))
+    setSelectedClipIds([])
   }, [updateTracks])
+
+  // --- Clip clipboard (copy / cut / paste / duplicate) -------------------------
+  // The placement/collision logic is pure and lives in engine/clipboard.ts;
+  // these handlers are thin wrappers that feed it the live doc and id factories.
+
+  const clipboardEnv = useMemo(
+    () => ({ kindOf: (assetId: string) => assetsById.get(assetId)?.kind, newClipId, newTrackId }),
+    [assetsById]
+  )
+
+  /** Copy the selected clips onto the clipboard. Returns whether any copied. */
+  const copySelectedClips = useCallback((): boolean => {
+    const payload = collectClips(
+      docRef.current.tracks,
+      selectedClipIdsRef.current,
+      (clipId) => sequenceRef.current.clipById(clipId)?.offsetSec ?? 0
+    )
+    if (!payload) return false
+    window.clipClipboard.write(JSON.stringify(payload))
+    return true
+  }, [])
+
+  const cutSelectedClips = useCallback((): void => {
+    if (copySelectedClips()) removeSelectedClips()
+  }, [copySelectedClips, removeSelectedClips])
+
+  /** Paste copied clips at the playhead. Returns false when the clipboard holds
+   * no clip payload (so the caller can fall back to media import); returns true
+   * even for a foreign-project payload we can't place, to consume the paste. */
+  const pasteClipsAtPlayhead = useCallback((): boolean => {
+    const raw = window.clipClipboard.read()
+    if (!raw) return false
+    let payload: ClipClipboardPayload
+    try {
+      payload = JSON.parse(raw) as ClipClipboardPayload
+    } catch {
+      return false
+    }
+    const plan = planPaste(docRef.current.tracks, payload, timeRef.current, clipboardEnv)
+    if (plan) {
+      updateTracks(() => plan.tracks)
+      setSelectedClipIds(plan.selectedIds)
+    }
+    return true
+  }, [clipboardEnv, updateTracks])
+
+  const duplicateSelectedClips = useCallback((): void => {
+    const plan = planDuplicate(docRef.current.tracks, selectedClipIdsRef.current, { newClipId })
+    if (!plan) return
+    updateTracks(() => plan.tracks)
+    setSelectedClipIds(plan.selectedIds)
+  }, [updateTracks])
+
+  /** Edit-menu Cut/Copy/Duplicate. Text fields (and live text selections) keep
+   * native behavior, mirroring how undo/redo route through runHistoryAction. */
+  const runClipboardAction = useCallback(
+    (action: 'cut' | 'copy' | 'duplicate'): void => {
+      const active = document.activeElement
+      const isTextEditor =
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        (active instanceof HTMLElement && active.isContentEditable)
+      const selection = window.getSelection()
+      const hasTextSelection = selection != null && !selection.isCollapsed
+      if (action !== 'duplicate' && (isTextEditor || hasTextSelection)) {
+        document.execCommand(action)
+        return
+      }
+      if (isTextEditor) return
+      if (action === 'copy') copySelectedClips()
+      else if (action === 'cut') cutSelectedClips()
+      else duplicateSelectedClips()
+    },
+    [copySelectedClips, cutSelectedClips, duplicateSelectedClips]
+  )
+  useEffect(() => window.editorEvents.onClipboardRequested(runClipboardAction), [runClipboardAction])
 
   // --- Track management ---------------------------------------------------------
 
@@ -1025,11 +724,12 @@ export default function EditScreen({
           clips: track.clips.filter((clip) => !deleted.has(clip.assetId))
         }))
       )
-      setSelectedClipId((currentId) => {
-        if (!currentId) return null
-        const clip = allClips(docRef.current.tracks).find((item) => item.id === currentId)
-        return clip && deleted.has(clip.assetId) ? null : currentId
-      })
+      setSelectedClipIds((current) =>
+        current.filter((id) => {
+          const clip = allClips(docRef.current.tracks).find((item) => item.id === id)
+          return !(clip && deleted.has(clip.assetId))
+        })
+      )
       setFocusedAssetId((currentId) => (currentId && deleted.has(currentId) ? null : currentId))
       dirtyRef.current = true
       return result.deletedIds
@@ -1054,11 +754,19 @@ export default function EditScreen({
   importPathsRef.current = importPaths
   const importClipboardRef = useRef(importClipboard)
   importClipboardRef.current = importClipboard
+  const pasteClipsRef = useRef(pasteClipsAtPlayhead)
+  pasteClipsRef.current = pasteClipsAtPlayhead
 
   useEffect(() => {
     const onPaste = (e: ClipboardEvent): void => {
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      // Copied timeline clips take precedence; copying anything else since
+      // will have replaced the custom clipboard format, so this reads false.
+      if (pasteClipsRef.current()) {
+        e.preventDefault()
+        return
+      }
       const files = Array.from(e.clipboardData?.files ?? [])
       const paths = files
         .map((f) => {
@@ -1175,22 +883,6 @@ export default function EditScreen({
     [screenCropMode, style.aspect, firstAsset, exportOutput]
   )
 
-  useEffect(() => {
-    const host = previewHostRef.current
-    if (!host) return
-    const updateBounds = (width: number, height: number): void => {
-      setPreviewBounds((current) =>
-        current.width === width && current.height === height ? current : { width, height }
-      )
-    }
-    updateBounds(host.clientWidth, host.clientHeight)
-    const observer = new ResizeObserver(([entry]) => {
-      updateBounds(entry.contentRect.width, entry.contentRect.height)
-    })
-    observer.observe(host)
-    return () => observer.disconnect()
-  }, [])
-
   const startExport = async (): Promise<void> => {
     setPlayingBoth(false)
     syncToTime(timeRef.current, false)
@@ -1241,6 +933,11 @@ export default function EditScreen({
     const onKey = (e: KeyboardEvent): void => {
       const tag = (e.target as HTMLElement)?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA') return
+      if (e.key === 'Escape' && previewFullscreenRef.current) {
+        e.preventDefault()
+        setPreviewFullscreen(false)
+        return
+      }
       if (previewModeRef.current === 'file') return
       if (e.key === 'Escape' && screenCropModeRef.current) {
         e.preventDefault()
@@ -1254,6 +951,11 @@ export default function EditScreen({
         dirtyRef.current = true
       } else if (e.code === 'Space') {
         e.preventDefault()
+        // A focused button (transport, zoom, split…) also activates on Space,
+        // firing its own click — that second toggle would cancel this one out
+        // into a no-op. Drop its focus so only playback toggles.
+        const active = document.activeElement
+        if (active instanceof HTMLElement && active.tagName === 'BUTTON') active.blur()
         togglePlay()
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault()
@@ -1264,399 +966,56 @@ export default function EditScreen({
       } else if (e.key.toLowerCase() === 's' && !e.metaKey && !e.ctrlKey) {
         splitAtPlayhead()
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && !selectedZoomIdRef.current) {
-        removeSelectedClip()
+        removeSelectedClips()
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+        e.preventDefault()
+        const dir = e.key === 'ArrowRight' ? 1 : -1
+        // ⌘←/→ jump to the timeline ends; ⇧ steps a full second; plain arrows
+        // step one frame.
+        if (e.metaKey || e.ctrlKey) stepTo(dir < 0 ? 0 : sequenceRef.current.durationSec)
+        else stepTo(timeRef.current + dir * (e.shiftKey ? 1 : FRAME_STEP_SEC))
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        // Previous/next edit point (clip or overlay edge), as in the big NLEs.
+        e.preventDefault()
+        if (playingRef.current) setPlayingBoth(false)
+        seekToEdge(e.key === 'ArrowDown' ? 1 : -1)
+      } else if (e.key === 'Home') {
+        e.preventDefault()
+        stepTo(0)
+      } else if (e.key === 'End') {
+        e.preventDefault()
+        stepTo(sequenceRef.current.durationSec)
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [togglePlay, runHistoryAction, splitAtPlayhead, removeSelectedClip])
+  }, [togglePlay, runHistoryAction, splitAtPlayhead, removeSelectedClips, stepTo, seekToEdge, setPlayingBoth])
 
-  // Main-screen crop editing always shows the full source and manipulates a
-  // normalized selection rectangle, so previously cropped pixels remain easy
-  // to restore without changing the output destructively.
-  const beginScreenCropDrag = (e: React.PointerEvent<HTMLCanvasElement>): void => {
-    const canvas = canvasRef.current
-    const hit = sequenceRef.current.clipAt(timeRef.current)
-    if (!canvas || !hit || e.button !== 0) return
-    e.preventDefault()
-
-    const bounds = canvas.getBoundingClientRect()
-    const px = ((e.clientX - bounds.left) / bounds.width) * canvas.width
-    const py = ((e.clientY - bounds.top) / bounds.height) * canvas.height
-    const crop = normalizeSourceCrop(styleRef.current.crop)
-    const cropEditorStyle = { ...styleRef.current, crop: undefined }
-    const layout = computeCardLayout({
-      style: cropEditorStyle,
-      camera: { cx: 0.5, cy: 0.5, zoom: 1 },
-      canvasWidth: canvas.width,
-      canvasHeight: canvas.height,
-      videoWidth: hit.clip.asset.width,
-      videoHeight: hit.clip.asset.height
-    })
-    const r = {
-      x: layout.cardX + crop.x * layout.cardW,
-      y: layout.cardY + crop.y * layout.cardH,
-      w: crop.width * layout.cardW,
-      h: crop.height * layout.cardH
-    }
-    const handleRadius = 10 * (canvas.width / Math.max(1, bounds.width))
-    const nearLeft = Math.abs(px - r.x) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearRight =
-      Math.abs(px - (r.x + r.w)) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearTop = Math.abs(py - r.y) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
-    const nearBottom =
-      Math.abs(py - (r.y + r.h)) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
-    const inside = px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
-    const moving = inside && !nearLeft && !nearRight && !nearTop && !nearBottom
-    if (!moving && !nearLeft && !nearRight && !nearTop && !nearBottom) return
-
-    const [startNx, startNy] = canvasPointToVideo(
-      layout,
-      hit.clip.asset.width,
-      hit.clip.asset.height,
-      px,
-      py
-    )
-    const minWidth = Math.max(0.01, (24 * (canvas.width / Math.max(1, bounds.width))) / layout.cardW)
-    const minHeight = Math.max(0.01, (24 * (canvas.height / Math.max(1, bounds.height))) / layout.cardH)
-    let finalCrop = crop
-    let changed = false
-    const point = (ev: PointerEvent): [number, number] => {
-      const x = ((ev.clientX - bounds.left) / bounds.width) * canvas.width
-      const y = ((ev.clientY - bounds.top) / bounds.height) * canvas.height
-      const [nx, ny] = canvasPointToVideo(layout, hit.clip.asset.width, hit.clip.asset.height, x, y)
-      return [clamp(nx, 0, 1), clamp(ny, 0, 1)]
-    }
-    const onMove = (ev: PointerEvent): void => {
-      const [nx, ny] = point(ev)
-      if (moving) {
-        finalCrop = {
-          ...crop,
-          x: clamp(crop.x + nx - startNx, 0, 1 - crop.width),
-          y: clamp(crop.y + ny - startNy, 0, 1 - crop.height)
-        }
-      } else {
-        const rightEdge = crop.x + crop.width
-        const bottomEdge = crop.y + crop.height
-        const left = nearLeft ? clamp(nx, 0, rightEdge - minWidth) : crop.x
-        const right = nearRight ? clamp(nx, crop.x + minWidth, 1) : rightEdge
-        const top = nearTop ? clamp(ny, 0, bottomEdge - minHeight) : crop.y
-        const bottom = nearBottom ? clamp(ny, crop.y + minHeight, 1) : bottomEdge
-        finalCrop = normalizeSourceCrop({ x: left, y: top, width: right - left, height: bottom - top })
-      }
-      changed = true
-      screenCropDraftRef.current = finalCrop
-      dirtyRef.current = true
-    }
-    const onUp = (): void => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-      window.removeEventListener('pointercancel', onUp)
-      screenCropDraftRef.current = null
-      if (changed) {
-        setStyle({ ...styleRef.current, crop: isFullSourceCrop(finalCrop) ? undefined : finalCrop })
-      }
-      dirtyRef.current = true
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-    window.addEventListener('pointercancel', onUp)
-  }
-
-  // Figma-style direct manipulation for visible overlay clips: click to select,
-  // drag the body to move, drag corners to resize, and (in crop mode) drag any
-  // edge/corner to crop non-destructively.
-  const beginOverlayDrag = (e: React.PointerEvent<HTMLCanvasElement>): void => {
-    if (screenCropModeRef.current) {
-      beginScreenCropDrag(e)
-      return
-    }
-    const canvas = canvasRef.current
-    if (!canvas || e.button !== 0 || selectedZoomIdRef.current) return
-    const rect = canvas.getBoundingClientRect()
-    const px = ((e.clientX - rect.left) / rect.width) * canvas.width
-    const py = ((e.clientY - rect.top) / rect.height) * canvas.height
-    const active = sequenceRef.current.overlaysAt(timeRef.current).map((hit) => hit.overlay)
-    const handleRadius = 10 * (canvas.width / Math.max(1, rect.width))
-    const rectFor = (overlay: (typeof active)[number]) =>
-      overlayRect(
-        { ...overlay.transform, sourceWidth: overlay.asset.width, sourceHeight: overlay.asset.height },
-        canvas.width,
-        canvas.height
-      )
-    const contains = (r: { x: number; y: number; w: number; h: number }, pad = 0): boolean =>
-      px >= r.x - pad && px <= r.x + r.w + pad && py >= r.y - pad && py <= r.y + r.h + pad
-
-    const selected = active.find((overlay) => overlay.doc.id === selectedClipIdRef.current)
-    const overlay =
-      selected && contains(rectFor(selected), handleRadius)
-        ? selected
-        : [...active].reverse().find((candidate) => contains(rectFor(candidate)))
-    if (!overlay) {
-      setSelectedClipId(null)
-      setCropModeClipId(null)
-      return
-    }
-
-    if (overlay.doc.id !== selectedClipIdRef.current) {
-      setSelectedClipId(overlay.doc.id)
-      setSelectedZoomId(null)
-      setCropModeClipId(null)
-    }
-
-    const r = rectFor(overlay)
-    e.preventDefault()
-    const clipId = overlay.doc.id
-    const cropEditing = cropModeClipIdRef.current === clipId && overlay.asset.kind === 'image'
-    const nearLeft = Math.abs(px - r.x) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearRight =
-      Math.abs(px - (r.x + r.w)) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearTop = Math.abs(py - r.y) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
-    const nearBottom =
-      Math.abs(py - (r.y + r.h)) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
-    const cornerX = nearLeft ? -1 : nearRight ? 1 : 0
-    const cornerY = nearTop ? -1 : nearBottom ? 1 : 0
-    const resizing = !cropEditing && (cornerX !== 0 || cornerY !== 0)
-    const cropping = cropEditing && (nearLeft || nearRight || nearTop || nearBottom)
-    if (!contains(r) && !resizing && !cropping) return
-
-    const startTransform = overlay.transform
-    const startCrop = startTransform.crop ?? { x: 0, y: 0, width: 1, height: 1 }
-    const point = (ev: PointerEvent): { x: number; y: number } => ({
-      x: ((ev.clientX - rect.left) / rect.width) * canvas.width,
-      y: ((ev.clientY - rect.top) / rect.height) * canvas.height
-    })
-    const onMove = (ev: PointerEvent): void => {
-      const p = point(ev)
-      if (cropping) {
-        const minSize = 20 * (canvas.width / Math.max(1, rect.width))
-        const left = nearLeft ? clamp(p.x, r.x, r.x + r.w - minSize) : r.x
-        const right = nearRight ? clamp(p.x, r.x + minSize, r.x + r.w) : r.x + r.w
-        const top = nearTop ? clamp(p.y, r.y, r.y + r.h - minSize) : r.y
-        const bottom = nearBottom ? clamp(p.y, r.y + minSize, r.y + r.h) : r.y + r.h
-        const crop = {
-          x: startCrop.x + ((left - r.x) / r.w) * startCrop.width,
-          y: startCrop.y + ((top - r.y) / r.h) * startCrop.height,
-          width: ((right - left) / r.w) * startCrop.width,
-          height: ((bottom - top) / r.h) * startCrop.height
-        }
-        patchClipAnywhere(clipId, (c) => ({
-          ...c,
-          transform: {
-            ...(c.transform ?? DEFAULT_OVERLAY_TRANSFORM),
-            cx: clamp((left + right) / 2 / canvas.width, 0, 1),
-            cy: clamp((top + bottom) / 2 / canvas.height, 0, 1),
-            scale: (bottom - top) / canvas.height,
-            crop
-          }
-        }))
-      } else if (resizing) {
-        const aspect = r.w / Math.max(1, r.h)
-        const minSize = 20 * (canvas.width / Math.max(1, rect.width))
-        const startWidthScale = startTransform.widthScale ?? 1
-        let nextH: number
-        let nextW: number
-        let nextWidthScale = startWidthScale
-        let nextCx = r.x + r.w / 2
-        let nextCy = r.y + r.h / 2
-        if (cornerX !== 0 && cornerY !== 0) {
-          const anchorX = cornerX < 0 ? r.x + r.w : r.x
-          const anchorY = cornerY < 0 ? r.y + r.h : r.y
-          const rawW = Math.abs(p.x - anchorX)
-          const rawH = Math.abs(p.y - anchorY)
-          nextH = Math.max(minSize, rawW / Math.max(0.01, aspect), rawH)
-          nextW = nextH * aspect
-          nextCx = anchorX + cornerX * nextW / 2
-          nextCy = anchorY + cornerY * nextH / 2
-        } else if (cornerX !== 0) {
-          const anchorX = cornerX < 0 ? r.x + r.w : r.x
-          nextW = Math.max(minSize, Math.abs(p.x - anchorX))
-          nextH = r.h
-          nextWidthScale = clamp(startWidthScale * (nextW / Math.max(1, r.w)), 0.05, 20)
-          nextCx = anchorX + cornerX * nextW / 2
-        } else {
-          const anchorY = cornerY < 0 ? r.y + r.h : r.y
-          nextH = Math.max(minSize, Math.abs(p.y - anchorY))
-          nextW = r.w
-          nextWidthScale = clamp(startWidthScale * (r.h / nextH), 0.05, 20)
-          nextCy = anchorY + cornerY * nextH / 2
-        }
-        patchClipAnywhere(clipId, (c) => ({
-          ...c,
-          transform: {
-            ...(c.transform ?? DEFAULT_OVERLAY_TRANSFORM),
-            cx: clamp(nextCx / canvas.width, 0, 1),
-            cy: clamp(nextCy / canvas.height, 0, 1),
-            scale: nextH / canvas.height,
-            widthScale: nextWidthScale
-          }
-        }))
-      } else {
-        const dx = (p.x - px) / canvas.width
-        const dy = (p.y - py) / canvas.height
-        patchClipAnywhere(clipId, (c) => ({
-          ...c,
-          transform: {
-            ...(c.transform ?? DEFAULT_OVERLAY_TRANSFORM),
-            cx: clamp(startTransform.cx + dx, 0, 1),
-            cy: clamp(startTransform.cy + dy, 0, 1)
-          }
-        }))
-      }
-      dirtyRef.current = true
-    }
-    const onUp = (): void => {
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', onUp)
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp)
-  }
-
-  const toggleOverlayCrop = (e: React.MouseEvent<HTMLCanvasElement>): void => {
-    if (selectedZoomId || screenCropModeRef.current) return
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const rect = canvas.getBoundingClientRect()
-    const px = ((e.clientX - rect.left) / rect.width) * canvas.width
-    const py = ((e.clientY - rect.top) / rect.height) * canvas.height
-    const hit = [...sequenceRef.current.overlaysAt(timeRef.current)]
-      .reverse()
-      .find(({ overlay }) => {
-        const r = overlayRect(
-          { ...overlay.transform, sourceWidth: overlay.asset.width, sourceHeight: overlay.asset.height },
-          canvas.width,
-          canvas.height
-        )
-        return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
-      })
-    if (!hit || hit.overlay.asset.kind !== 'image') return
-    e.preventDefault()
-    setSelectedClipId(hit.overlay.doc.id)
-    setSelectedZoomId(null)
-    setCropModeClipId((current) => (current === hit.overlay.doc.id ? null : hit.overlay.doc.id))
-    dirtyRef.current = true
-  }
-
-  const updateOverlayCursor = (e: React.PointerEvent<HTMLCanvasElement>): void => {
-    if (screenCropModeRef.current) {
-      const canvas = canvasRef.current
-      const hit = sequenceRef.current.clipAt(timeRef.current)
-      if (!canvas || !hit) {
-        setPreviewCursor('default')
-        return
-      }
-      const bounds = canvas.getBoundingClientRect()
-      const px = ((e.clientX - bounds.left) / bounds.width) * canvas.width
-      const py = ((e.clientY - bounds.top) / bounds.height) * canvas.height
-      const crop = normalizeSourceCrop(screenCropDraftRef.current ?? styleRef.current.crop)
-      const layout = computeCardLayout({
-        style: { ...styleRef.current, crop: undefined },
-        camera: { cx: 0.5, cy: 0.5, zoom: 1 },
-        canvasWidth: canvas.width,
-        canvasHeight: canvas.height,
-        videoWidth: hit.clip.asset.width,
-        videoHeight: hit.clip.asset.height
-      })
-      const r = {
-        x: layout.cardX + crop.x * layout.cardW,
-        y: layout.cardY + crop.y * layout.cardH,
-        w: crop.width * layout.cardW,
-        h: crop.height * layout.cardH
-      }
-      const radius = 10 * (canvas.width / Math.max(1, bounds.width))
-      const nearLeft = Math.abs(px - r.x) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearRight =
-        Math.abs(px - (r.x + r.w)) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearTop = Math.abs(py - r.y) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      const nearBottom =
-        Math.abs(py - (r.y + r.h)) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      let next = 'default'
-      if ((nearLeft && nearTop) || (nearRight && nearBottom)) next = 'nwse-resize'
-      else if ((nearRight && nearTop) || (nearLeft && nearBottom)) next = 'nesw-resize'
-      else if (nearLeft || nearRight) next = 'ew-resize'
-      else if (nearTop || nearBottom) next = 'ns-resize'
-      else if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) next = 'move'
-      setPreviewCursor((current) => (current === next ? current : next))
-      return
-    }
-    if (selectedZoomIdRef.current) {
-      setPreviewCursor('crosshair')
-      return
-    }
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const bounds = canvas.getBoundingClientRect()
-    const px = ((e.clientX - bounds.left) / bounds.width) * canvas.width
-    const py = ((e.clientY - bounds.top) / bounds.height) * canvas.height
-    const active = sequenceRef.current.overlaysAt(timeRef.current).map((hit) => hit.overlay)
-    const selected = active.find((overlay) => overlay.doc.id === selectedClipIdRef.current)
-    let next = 'default'
-    if (selected) {
-      const r = overlayRect(
-        { ...selected.transform, sourceWidth: selected.asset.width, sourceHeight: selected.asset.height },
-        canvas.width,
-        canvas.height
-      )
-      const radius = 10 * (canvas.width / Math.max(1, bounds.width))
-      const nearLeft = Math.abs(px - r.x) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearRight =
-        Math.abs(px - (r.x + r.w)) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearTop = Math.abs(py - r.y) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      const nearBottom =
-        Math.abs(py - (r.y + r.h)) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      if ((nearLeft && nearTop) || (nearRight && nearBottom)) next = 'nwse-resize'
-      else if ((nearRight && nearTop) || (nearLeft && nearBottom)) next = 'nesw-resize'
-      else if (nearLeft || nearRight) next = 'ew-resize'
-      else if (nearTop || nearBottom) next = 'ns-resize'
-      else if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) next = 'move'
-    }
-    if (next === 'default') {
-      const overUnselected = [...active].reverse().some((overlay) => {
-        const r = overlayRect(
-          { ...overlay.transform, sourceWidth: overlay.asset.width, sourceHeight: overlay.asset.height },
-          canvas.width,
-          canvas.height
-        )
-        return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
-      })
-      if (overUnselected) next = 'pointer'
-    }
-    setPreviewCursor((current) => (current === next ? current : next))
-  }
-
-  // Click the preview to retarget the selected zoom: map the clicked canvas
-  // pixel back through the current frame's card layout to normalized video
-  // coordinates (the inverse of what the compositor draws).
-  const retargetFromCanvas = (e: React.MouseEvent<HTMLCanvasElement>): void => {
-    if (!selectedZoomId) return
-    const canvas = canvasRef.current
-    const hit = sequenceRef.current.clipAt(timeRef.current)
-    if (!canvas || !hit) return
-    const rect = canvas.getBoundingClientRect()
-    const bx = ((e.clientX - rect.left) / rect.width) * canvas.width
-    const by = ((e.clientY - rect.top) / rect.height) * canvas.height
-    const cam = sequenceRef.current.evaluate(timeRef.current).camera
-    const layout = computeCardLayout({
+  // Direct-manipulation pointer handlers for the preview canvas (overlay
+  // move/resize/crop, screen crop editor, hover cursor, zoom retarget) live in
+  // useCanvasInteractions; they read live preview state via the refs/values below.
+  const { beginOverlayDrag, toggleOverlayCrop, updateOverlayCursor, retargetFromCanvas } =
+    useCanvasInteractions({
+      canvasRef,
+      sequenceRef,
+      timeRef,
+      styleRef,
+      screenCropModeRef,
+      screenCropDraftRef,
+      selectedZoomIdRef,
+      selectedClipIdRef,
+      cropModeClipIdRef,
+      dirtyRef,
+      selectedZoomId,
       style,
-      camera: cam,
-      canvasWidth: canvas.width,
-      canvasHeight: canvas.height,
-      videoWidth: hit.clip.asset.width,
-      videoHeight: hit.clip.asset.height
+      setStyle,
+      setSelectedClipId,
+      setCropModeClipId,
+      setSelectedZoomId,
+      setPreviewCursor,
+      patchClipAnywhere,
+      updateZoom
     })
-    const [sourceX, sourceY] = canvasPointToVideo(
-      layout,
-      hit.clip.asset.width,
-      hit.clip.asset.height,
-      bx,
-      by
-    )
-    const nx = clamp(sourceX, layout.crop.x, layout.crop.x + layout.crop.width)
-    const ny = clamp(sourceY, layout.crop.y, layout.crop.y + layout.crop.height)
-    updateZoom(selectedZoomId, { cx: nx, cy: ny })
-    dirtyRef.current = true
-  }
 
   // --- Derived view state ------------------------------------------------------------
 
@@ -1764,28 +1123,6 @@ export default function EditScreen({
     setPreviewMode('file')
   }
 
-  const previewScale = Math.min(1, PREVIEW_MAX_W / output.width, PREVIEW_MAX_H / output.height)
-  const maxPreviewW = Math.round(output.width * previewScale)
-  const widthConstrainedScale =
-    previewBounds.width > 0 ? Math.min(previewScale, previewBounds.width / output.width) : previewScale
-  // Growing the timeline should visibly shrink the preview even when its width,
-  // rather than its height, was the original fitting constraint.
-  const timelineAdjustedScale = Math.max(
-    1 / output.height,
-    widthConstrainedScale - (timelineHeight - TIMELINE_MIN_HEIGHT) / output.height
-  )
-  const availableScale =
-    previewBounds.width > 0 && previewBounds.height > 0
-      ? Math.min(timelineAdjustedScale, previewBounds.height / output.height)
-      : timelineAdjustedScale
-  const displayW = Math.max(1, Math.floor(output.width * availableScale))
-  const displayH = Math.max(1, Math.floor(output.height * availableScale))
-  // Backing-store size: render at Retina density so the preview isn't soft,
-  // but never larger than the actual output resolution (no wasted pixels).
-  const dpr = Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2)
-  const canvasW = Math.min(output.width, Math.round(maxPreviewW * dpr))
-  const canvasH = Math.round((canvasW * output.height) / output.width)
-
   return (
     <div
       className="flex min-h-0 flex-1 flex-col"
@@ -1812,11 +1149,6 @@ export default function EditScreen({
       <EditorHeader
         title={project.doc.name}
         onBack={onBack}
-        onOpenFolder={() => window.recorder.revealRecording(project.folder)}
-        onUndo={undo}
-        onRedo={redo}
-        canUndo={canUndo}
-        canRedo={canRedo}
         onExport={() => void startExport()}
         exportDisabled={exportState.phase === 'running' || !mediaReady || sequence.durationSec <= 0}
       />
@@ -1855,112 +1187,42 @@ export default function EditScreen({
             <div className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border transition-colors group-hover:bg-accent" />
           </div>
 
-          <main
-            aria-label="Preview"
-            className={`flex min-w-0 flex-col px-editor-gap pt-editor-gap ${
-              previewMode === 'project'
-                ? 'pb-[calc(3.5rem+var(--spacing-editor-edge))]'
-                : 'pb-editor-gap'
-            }`}
-          >
-            <PreviewToolbar
-              mode={previewMode}
-              fileName={focusedAsset?.name ?? null}
-              onModeChange={changePreviewMode}
-              aspect={style.aspect}
-              onAspectChange={(a) => setStyle({ ...style, aspect: a })}
-              cropActive={screenCropMode}
-              cropApplied={!isFullSourceCrop(style.crop)}
-              onToggleCrop={toggleScreenCrop}
-              onResetCrop={resetScreenCrop}
-            />
-            <div
-              ref={previewHostRef}
-              className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden"
-            >
-              <canvas
-                ref={canvasRef}
-                width={canvasW}
-                height={canvasH}
-                className="max-h-full max-w-full object-contain"
-                style={{
-                  width: `${displayW}px`,
-                  height: `${displayH}px`,
-                  visibility: previewMode === 'project' && mediaReady ? 'visible' : 'hidden',
-                  pointerEvents: previewMode === 'project' ? 'auto' : 'none',
-                  cursor: !screenCropMode && selectedZoomId ? 'crosshair' : previewCursor
-                }}
-                onClick={retargetFromCanvas}
-                onPointerDown={beginOverlayDrag}
-                onPointerMove={updateOverlayCursor}
-                onPointerLeave={() =>
-                  setPreviewCursor(!screenCropModeRef.current && selectedZoomIdRef.current ? 'crosshair' : 'default')
-                }
-                onDoubleClick={toggleOverlayCrop}
-              />
-              {previewMode === 'file' && focusedAsset && <FilePreview asset={focusedAsset} />}
-              {previewMode === 'project' && selectedZoomId && mediaReady && (
-                <div className="pointer-events-none absolute bottom-3 left-1/2 z-[4] -translate-x-1/2 rounded-full border border-border bg-black/70 px-3 py-[5px] text-[11px] text-white">
-                  Click to set this zoom&rsquo;s target
-                </div>
-              )}
-              {previewMode === 'project' && !mediaReady && !pool.error && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3.5 p-6 text-center text-[13px] text-fg-dim">
-                  <Spinner />
-                  <p className="max-w-[340px] leading-normal">Preparing your project…</p>
-                </div>
-              )}
-              {previewMode === 'project' && pool.error && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-3.5 p-6 text-center text-[13px] text-fg-dim">
-                  <div className="text-[30px] text-danger">⚠</div>
-                  <p className="max-w-[340px] leading-normal">{pool.error}</p>
-                  <div className="flex items-center gap-2.5">
-                    <Button variant="primary" onClick={pool.retry}>
-                      Try again
-                    </Button>
-                    <Button variant="ghost" onClick={onBack}>
-                      Back to home
-                    </Button>
-                  </div>
-                </div>
-              )}
-            </div>
-            {previewMode === 'project' && (
-              <div
-                className="absolute z-30 flex -translate-x-1/2 items-center gap-editor-gap overflow-x-auto rounded-xl border border-border bg-panel/95 p-1.5 shadow-menu backdrop-blur-xl"
-                style={{
-                  bottom: `calc(${timelineHeight}px + var(--spacing-editor-gutter) + var(--spacing-editor-edge))`,
-                  left: `calc(50% + ${(mediaPanelWidth - inspectorWidth) / 2}px)`,
-                  maxWidth: `calc(100% - ${mediaPanelWidth + inspectorWidth}px - var(--spacing-editor-edge) - var(--spacing-editor-edge) - var(--spacing-editor-gutter) - var(--spacing-editor-gutter))`
-                }}
-              >
-                <Button size="icon" onClick={() => scrub(0)} disabled={!mediaReady} title="Jump to start">
-                  ⏮
-                </Button>
-                <Button size="icon" onClick={togglePlay} disabled={!mediaReady || sequence.durationSec <= 0}>
-                  {playing ? '⏸' : '▶'}
-                </Button>
-                <Button size="icon" onClick={() => scrub(sequence.durationSec)} disabled={!mediaReady} title="Jump to end">
-                  ⏭
-                </Button>
-                <span className="flex-shrink-0 text-[12px] text-fg-dim tabular-nums">
-                  {formatTime(time)} / {formatTime(sequence.durationSec)}
-                </span>
-                <div className="mx-1 h-[18px] w-px bg-border" />
-                <Button size="icon" onClick={splitAtPlayhead} disabled={!mediaReady} title="Split clip at playhead (S)">
-                  <ScissorsIcon size={14} />
-                </Button>
-                <Button
-                  size="icon"
-                  onClick={removeSelectedClip}
-                  disabled={!selectedClipId}
-                  title="Delete selected clip (⌫)"
-                >
-                  <TrashIcon size={14} />
-                </Button>
-              </div>
-            )}
-          </main>
+          <PreviewPane
+            previewMode={previewMode}
+            onModeChange={changePreviewMode}
+            focusedAsset={focusedAsset}
+            aspect={style.aspect}
+            onAspectChange={(a) => setStyle({ ...style, aspect: a })}
+            cropActive={screenCropMode}
+            cropApplied={!isFullSourceCrop(style.crop)}
+            onToggleCrop={toggleScreenCrop}
+            onResetCrop={resetScreenCrop}
+            previewHostRef={previewHostRef}
+            canvasRef={canvasRef}
+            previewFullscreen={previewFullscreen}
+            setPreviewFullscreen={setPreviewFullscreen}
+            output={output}
+            mediaReady={mediaReady}
+            poolError={pool.error}
+            onRetry={pool.retry}
+            onBack={onBack}
+            selectedZoomId={selectedZoomId}
+            screenCropMode={screenCropMode}
+            previewCursor={previewCursor}
+            setPreviewCursor={setPreviewCursor}
+            screenCropModeRef={screenCropModeRef}
+            selectedZoomIdRef={selectedZoomIdRef}
+            dirtyRef={dirtyRef}
+            onCanvasClick={retargetFromCanvas}
+            onCanvasPointerDown={beginOverlayDrag}
+            onCanvasPointerMove={updateOverlayCursor}
+            onCanvasDoubleClick={toggleOverlayCrop}
+            scrub={scrub}
+            togglePlay={togglePlay}
+            playing={playing}
+            time={time}
+            durationSec={sequence.durationSec}
+          />
 
           <div
             role="separator"
@@ -2003,74 +1265,57 @@ export default function EditScreen({
           </aside>
         </div>
 
-        <div
-          role="separator"
-          aria-label="Resize timeline"
-          aria-orientation="horizontal"
-          className="group relative z-20 h-editor-gutter flex-none cursor-row-resize touch-none"
-          onPointerDown={startTimelineResize}
-          onPointerMove={onTimelineResizeMove}
-          onPointerUp={endTimelineResize}
-          onPointerCancel={endTimelineResize}
-          title="Drag to resize timeline"
-        >
-          <div className="absolute inset-x-0 bottom-0 h-px bg-border transition-colors group-hover:bg-accent" />
-        </div>
-
-        <div
-          className="relative flex min-h-0 flex-none flex-col overflow-y-auto"
-          style={{ height: `${timelineHeight}px` }}
-        >
-          <div className="absolute top-0 right-0 z-20 flex h-[22px] items-center gap-editor-gap rounded-bl-lg bg-bg/95 px-editor-edge">
-            <label
-              htmlFor="timeline-zoom"
-              className="text-[10px] tracking-[0.08em] whitespace-nowrap text-fg-dim uppercase"
-            >
-              Zoom
-            </label>
-            <RangeInput
-              id="timeline-zoom"
-              aria-label="Timeline zoom"
-              className="w-[100px]"
-              min={1}
-              max={30}
-              step={0.5}
-              value={timelineZoom}
-              onChange={setTimelineZoom}
-            />
-          </div>
-          <Timeline
-            duration={sequence.durationSec}
-            currentTime={time}
-            playing={playing}
-            onSeek={scrub}
-            zoom={timelineZoom}
-            ready={mediaReady}
-            tracks={timelineTracks}
-            selectedClipId={selectedClipId}
-            onSelectClip={(id) => {
-              setSelectedClipId(id)
-              if (id) setSelectedZoomId(null)
-            }}
-            onMoveClip={moveClipWithinTrack}
-            onTrimClip={trimClipEdge}
-            onDropAsset={dropAssetOnTrack}
-            onReparent={moveClipToTrack}
-            onToggleTrack={toggleTrack}
-            onAddTrack={addOverlayTrack}
-            onRemoveTrack={removeOverlayTrack}
-            onReorderTrack={reorderOverlayTrack}
-            zooms={globalZooms}
-            selectedZoomId={selectedZoomId}
-            onSelectZoom={(id) => {
-              setSelectedZoomId(id)
-              if (id) setSelectedClipId(null)
-            }}
-            onChangeZoom={updateZoom}
-            onAddZoom={addZoom}
-            onRemoveZoom={removeZoom}
-          />
-        </div>
+        <TimelinePane
+          height={timelineHeight}
+          onStartResize={startTimelineResize}
+          onResizeMove={onTimelineResizeMove}
+          onEndResize={endTimelineResize}
+          onSplit={splitAtPlayhead}
+          canSplit={mediaReady}
+          onDelete={removeSelectedClips}
+          canDelete={selectedClipIds.length > 0}
+          onUndo={undo}
+          canUndo={canUndo}
+          onRedo={redo}
+          canRedo={canRedo}
+          timelineZoom={timelineZoom}
+          onTimelineZoom={setTimelineZoom}
+          duration={sequence.durationSec}
+          currentTime={time}
+          playing={playing}
+          onSeek={scrub}
+          ready={mediaReady}
+          tracks={timelineTracks}
+          selectedClipIds={selectedClipIds}
+          onSelectClip={(id, additive) => {
+            setSelectedClipIds((current) => {
+              if (!additive) return [id]
+              return current.includes(id) ? current.filter((x) => x !== id) : [...current, id]
+            })
+            setSelectedZoomId(null)
+          }}
+          onSelectClips={(ids) => {
+            setSelectedClipIds(ids)
+            if (ids.length > 0) setSelectedZoomId(null)
+          }}
+          onMoveClip={moveClipWithinTrack}
+          onTrimClip={trimClipEdge}
+          onDropAsset={dropAssetOnTrack}
+          onReparent={moveClipToTrack}
+          onToggleTrack={toggleTrack}
+          onAddTrack={addOverlayTrack}
+          onRemoveTrack={removeOverlayTrack}
+          onReorderTrack={reorderOverlayTrack}
+          zooms={globalZooms}
+          selectedZoomId={selectedZoomId}
+          onSelectZoom={(id) => {
+            setSelectedZoomId(id)
+            if (id) setSelectedClipId(null)
+          }}
+          onChangeZoom={updateZoom}
+          onAddZoom={addZoom}
+          onRemoveZoom={removeZoom}
+        />
 
         {exportState.phase === 'running' && (
           <Modal>
@@ -2091,129 +1336,4 @@ export default function EditScreen({
       </div>
     </div>
   )
-}
-
-// --- Helpers -----------------------------------------------------------------
-
-/** Fill in dimensions/duration/audio for a freshly imported asset. */
-async function probeAsset(asset: LoadedAsset): Promise<LoadedAsset> {
-  if (asset.kind === 'image') {
-    if (asset.width > 0) return asset
-    const img = new Image()
-    img.src = asset.url
-    await img.decode()
-    return { ...asset, width: img.naturalWidth, height: img.naturalHeight }
-  }
-  if (asset.width > 0 && asset.durationSec > 0) return asset
-  const video = document.createElement('video')
-  video.src = asset.url
-  video.preload = 'metadata'
-  await new Promise<void>((resolve, reject) => {
-    video.onloadedmetadata = () => resolve()
-    video.onerror = () => reject(new Error(`Could not read ${asset.name}`))
-  })
-  const width = video.videoWidth
-  const height = video.videoHeight
-  const durationSec = Number.isFinite(video.duration) ? video.duration : 0
-  video.removeAttribute('src')
-  video.load()
-  // Audio detection: try decoding the container's audio track.
-  let hasAudio = false
-  try {
-    const bytes = await (await fetch(asset.url)).arrayBuffer()
-    const ctx = new AudioContext()
-    try {
-      await ctx.decodeAudioData(bytes)
-      hasAudio = true
-    } finally {
-      void ctx.close()
-    }
-  } catch {
-    hasAudio = false
-  }
-  return { ...asset, width, height, durationSec, hasAudio }
-}
-
-/** Pure reducer applying AI ops to the editor doc; returns notes for the chat.
- * Clip-level ops target the main track (the agent edits the primary cut). */
-function reduceAiOps(
-  doc: EditorDoc,
-  ops: AiOp[],
-  sequence: Sequence,
-  assetsById: Map<string, LoadedAsset>
-): { doc: EditorDoc; notes: string[] } {
-  const mainClips = mainOf(doc.tracks).clips
-  let clips = mainClips
-  let style = doc.style
-  const notes: string[] = []
-
-  for (const op of ops) {
-    switch (op.op) {
-      case 'setStyle': {
-        style = { ...style, ...op.patch }
-        notes.push(`Updated style: ${Object.keys(op.patch).join(', ')}`)
-        break
-      }
-      case 'cutRange': {
-        clips = cutRange(clips, op.start, op.end)
-        notes.push(`Cut ${op.start.toFixed(1)}s–${op.end.toFixed(1)}s`)
-        break
-      }
-      case 'addZoom': {
-        const hit = sequence.clipAt(op.start)
-        if (!hit) break
-        const zoom: ZoomRegionDoc = {
-          id: `ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          start: hit.sourceT,
-          end: Math.min(hit.clip.doc.outSec, hit.sourceT + Math.max(0.4, op.end - op.start)),
-          zoom: clamp(op.zoom ?? 2, 1.1, 4),
-          cx: clamp(op.cx ?? 0.5, 0, 1),
-          cy: clamp(op.cy ?? 0.5, 0, 1),
-          auto: false
-        }
-        clips = clips.map((c) => (c.id === hit.clip.doc.id ? { ...c, zooms: [...c.zooms, zoom] } : c))
-        notes.push(`Added a ${zoom.zoom.toFixed(1)}× zoom at ${op.start.toFixed(1)}s`)
-        break
-      }
-      case 'removeZoom': {
-        const [clipId, zoomId] = parseZoomGid(op.id)
-        clips = clips.map((c) =>
-          c.id === clipId ? { ...c, zooms: c.zooms.filter((z) => z.id !== zoomId) } : c
-        )
-        notes.push('Removed a zoom')
-        break
-      }
-      case 'setClipVolume': {
-        clips = clips.map((c) => (c.id === op.clipId ? { ...c, volume: clamp(op.volume, 0, 1) } : c))
-        notes.push(`Set clip volume to ${Math.round(clamp(op.volume, 0, 1) * 100)}%`)
-        break
-      }
-      case 'moveClip': {
-        clips = moveClip(clips, op.clipId, op.toIndex)
-        notes.push('Reordered clips')
-        break
-      }
-      case 'removeClip': {
-        clips = clips.filter((c) => c.id !== op.clipId)
-        notes.push('Removed a clip')
-        break
-      }
-      case 'trimClip': {
-        clips = clips.map((c) => {
-          if (c.id !== op.clipId) return c
-          const asset = assetsById.get(c.assetId)
-          const max = asset && asset.durationSec > 0 ? asset.durationSec : 600
-          const inSec = op.inSec != null ? clamp(op.inSec, 0, c.outSec - MIN_CLIP_LEN) : c.inSec
-          const outSec = op.outSec != null ? clamp(op.outSec, inSec + MIN_CLIP_LEN, max) : c.outSec
-          return { ...c, inSec, outSec }
-        })
-        notes.push('Trimmed a clip')
-        break
-      }
-    }
-  }
-
-  if (clips === mainClips && style === doc.style) return { doc, notes }
-  const tracks = doc.tracks.map((t) => (t.kind === 'main' ? { ...t, clips } : t))
-  return { doc: { style, tracks }, notes }
 }

@@ -9,6 +9,7 @@ import { Recorder, deleteRecording, listAudioApps, listRecordings, listWindows, 
 import * as ai from './ai'
 import * as projects from './projects'
 import { buildMenu } from './menu'
+import { decideActivation, pointerInNotchRects, shouldShowNotch, type ActivationTrigger } from './activation'
 
 // In dev the process name resolves to "Electron"; force it so the macOS app
 // menu (and About panel) reads "Screen Studio Dupe" like the packaged build.
@@ -76,6 +77,45 @@ let tray: Tray | null = null
 // Top-of-screen notch HUD and the latest project snapshot it renders.
 let notchWindow: BrowserWindow | null = null
 let currentProject: NotchProject | null = null
+// The folder of the most recently opened project. Unlike `currentProject`
+// (which the editor clears to null when it navigates home or closes), this is
+// sticky for the whole session, so re-activating the app after the editor has
+// been closed can reopen the last project instead of dropping to empty home.
+let lastProjectFolder: string | null = null
+// Whether the notch HUD pill is enabled (toggled from the View menu). When
+// disabled the window is hidden and stays hidden across recordings.
+let notchEnabled = true
+// Whether one of our own windows is currently the frontmost app. Driven by
+// editor/home window `focus` (→ active) and `did-resign-active` (→ background).
+// Keying off window FOCUS rather than app `did-become-active` is deliberate: the
+// notch is a non-activating panel, so clicking the pill never focuses an editor
+// window — which means pill clicks can't be misread as "the user switched into
+// the app" and wrongly hide the notch. Assume active at launch (the app comes up
+// frontmost and the initial window focuses).
+let appActive = true
+
+/**
+ * Reconcile the notch window's visibility with the current state. Visibility is
+ * decided by the pure, unit-tested `shouldShowNotch` (see activation.ts) so the
+ * one rule can't drift; this only performs the window work. Uses `showInactive`
+ * so surfacing the pill never steals focus (which would flip us back to active
+ * and immediately hide it again).
+ */
+function updateNotchVisibility(): void {
+  const win = notchWindow
+  if (!win || win.isDestroyed()) return
+  const show = shouldShowNotch({ isE2E, notchEnabled, isRecording: recorder.isRecording, appActive })
+  if (show) {
+    if (!win.isVisible()) {
+      win.showInactive()
+      // Re-assert the level/collection behavior after showing so it floats above
+      // other apps and fullscreen Spaces (setting it only pre-show can be lost).
+      win.setAlwaysOnTop(true, process.platform === 'darwin' ? 'pop-up-menu' : 'floating')
+    }
+  } else if (win.isVisible()) {
+    win.hide()
+  }
+}
 
 const preload = join(__dirname, '../preload/index.mjs')
 
@@ -120,8 +160,8 @@ function createEditorWindow({ show = false }: { show?: boolean } = {}): BrowserW
     title: 'Screen Studio Dupe',
     backgroundColor: '#09090a',
     titleBarStyle: 'hidden',
-    // Vertically center the traffic lights within the taller (60px) header.
-    trafficLightPosition: { x: 20, y: 23 },
+    // Vertically center the traffic lights within the 48px header.
+    trafficLightPosition: { x: 20, y: 18 },
     fullscreenable: false,
     // Keep rAF/timers alive when occluded: the playback engine and exporter
     // run on the render loop, and macOS occlusion would freeze them mid-play.
@@ -139,9 +179,14 @@ function createEditorWindow({ show = false }: { show?: boolean } = {}): BrowserW
   }
   editorWindows.add(win)
   editorWindow = win
-  // Track the most recently focused window as the primary target.
+  // Track the most recently focused window as the primary target. Focusing any
+  // of our windows means the user is working in the app, so tuck the ambient
+  // notch pill away. (A pill click can't reach here — the notch is a
+  // non-activating panel and never focuses an editor window.)
   win.on('focus', () => {
     editorWindow = win
+    appActive = true
+    updateNotchVisibility()
   })
   win.on('enter-full-screen', () => win.webContents.send('window:fullscreen-changed', true))
   win.on('leave-full-screen', () => win.webContents.send('window:fullscreen-changed', false))
@@ -222,7 +267,52 @@ function restoreEditorsAfterRecording(): void {
     }
   }
   hiddenForRecording.clear()
-  if (notchWindow && !notchWindow.isDestroyed() && !isE2E) notchWindow.show()
+  // Restoring the editors brings the app frontmost, so this typically keeps the
+  // notch hidden; it reappears only once the app is backgrounded again.
+  updateNotchVisibility()
+}
+
+/**
+ * Enable/disable the notch HUD pill (driven by the View menu checkbox). Hiding
+ * keeps the window around so re-enabling is instant; enabling lazily creates the
+ * window if it was never spawned (e.g. in a fresh session).
+ */
+function setNotchEnabled(on: boolean): void {
+  notchEnabled = on
+  // Keep both menus' checkmarks in sync no matter which one triggered the flip.
+  applyApplicationMenu()
+  applyTrayMenu()
+  if (isE2E) return
+  if (on) {
+    // Always spin up a fresh window rather than reusing a hidden one. Reusing
+    // it left the click-through machinery (the cursor-poll interactivity flag,
+    // the ignore-mouse-events state, and the non-activating panel style mask)
+    // in a stale state across hide/show, so the pill/panel stopped receiving
+    // clicks. A fresh window replays the exact setup that works at startup.
+    if (!notchWindow || notchWindow.isDestroyed()) createNotchWindow()
+  } else if (notchWindow && !notchWindow.isDestroyed()) {
+    // destroy() fires 'closed', which clears the cursor poll and nulls the ref.
+    notchWindow.destroy()
+  }
+}
+
+/** (Re)builds and installs the application (menu-bar) menu. */
+function applyApplicationMenu(): void {
+  Menu.setApplicationMenu(
+    trackNativeMenu(
+      buildMenu({
+        newRecording: () => showWidget(),
+        newWindow: () => createEditorWindow({ show: true }),
+        undo: () => editorWindow?.webContents.send('menu:history', 'undo'),
+        redo: () => editorWindow?.webContents.send('menu:history', 'redo'),
+        clipboard: (action) => editorWindow?.webContents.send('menu:clipboard', action),
+        startExport: () => editorWindow?.webContents.send('menu:export'),
+        hasEditor: () => anyEditorVisible(),
+        isNotchEnabled: () => notchEnabled,
+        setNotchEnabled: (value) => setNotchEnabled(value)
+      })
+    )
+  )
 }
 
 /** Bottom-center the widget above the Dock for a given content size. */
@@ -497,16 +587,36 @@ function createTray(): void {
   icon.setTemplateImage(true)
   tray = new Tray(icon)
   tray.setToolTip('Screen Studio Dupe')
+  applyTrayMenu()
+  // No left-click handler: on macOS a tray with a context menu still emits
+  // 'click' when the icon is clicked to open the menu, so a showWidget() here
+  // would pop the recorder bar every time you open the tray menu. Start a
+  // recording via the menu's "New Recording…" item instead.
+}
+
+/**
+ * (Re)builds the tray dropdown. Called on creation and whenever the notch toggle
+ * flips, so the "Show Notch Pill" checkmark reflects the live state.
+ */
+function applyTrayMenu(): void {
+  if (!tray) return
   tray.setContextMenu(
-    Menu.buildFromTemplate([
-      { label: 'New Recording…', click: () => showWidget() },
-      { label: 'New Window', click: () => createEditorWindow({ show: true }) },
-      { type: 'separator' },
-      { label: 'Quit Screen Studio Dupe', role: 'quit' }
-    ])
+    trackNativeMenu(
+      Menu.buildFromTemplate([
+        { label: 'New Recording…', click: () => showWidget() },
+        { label: 'New Window', click: () => createEditorWindow({ show: true }) },
+        { type: 'separator' },
+        {
+          label: 'Show Notch Pill',
+          type: 'checkbox',
+          checked: notchEnabled,
+          click: (item) => setNotchEnabled(item.checked)
+        },
+        { type: 'separator' },
+        { label: 'Quit Screen Studio Dupe', role: 'quit' }
+      ])
+    )
   )
-  // Left-click opens the recorder widget directly.
-  tray.on('click', () => showWidget())
 }
 
 // The notch window is sized to fit its content (pill + panels, plus a generous
@@ -514,32 +624,86 @@ function createTray(): void {
 // the primary display. The shadow margin doesn't block clicks: the window is
 // click-through except while the cursor is inside one of the interactive UI
 // rects the renderer publishes (see the cursor poll below).
-// The defaults only cover the first paint; the renderer reports its real
-// content size via notch:resize immediately after mounting.
-const NOTCH_DEFAULT_WIDTH = 360
-const NOTCH_DEFAULT_HEIGHT = 120
+// The defaults match the renderer's fixed content box (fixed width + reserved
+// tallest-state height) so the first paint is already correctly sized and
+// centered; the renderer still reports its exact size via notch:resize after
+// mounting. Keeping the size constant across states (hover, switcher dropdown)
+// is deliberate: any resize can make macOS re-clamp this non-activating panel's
+// top edge and shift the pill, so the window is sized once for the tallest state.
+const NOTCH_DEFAULT_WIDTH = 740
+const NOTCH_DEFAULT_HEIGHT = 480
 
 // Window-relative rects of the notch's interactive UI (pill, files panel, open
 // dropdown), published by the renderer whenever layout changes.
 let notchUiRects: Rect[] = []
 let notchInteractive = false
+// Timestamp of the last pointer press inside the notch window. Clicking the pill
+// can make the app frontmost and fire `did-become-active`/`activate`, which would
+// otherwise surface the editor — but the notch must never be treated as a page.
+// A recent notch press marks the ensuing activation as notch-originated so the
+// activation handler suppresses it (see decideActivation's `notchInteracting`).
+let lastNotchInteractionAt = 0
+// How long after a notch press an activation is still considered notch-caused.
+// The activation fires within a few ms of the press; this is a generous margin
+// that stays well under any plausible click-then-Cmd-Tab gap.
+const NOTCH_INTERACTION_WINDOW_MS = 500
+// True while a native menu (app menu bar or tray) is open. The notch is an
+// always-on-top interactive panel over the top-center of the screen, so a menu
+// that drops over it would otherwise have its clicks eaten by the notch. While
+// a menu is open we force the notch click-through so menu clicks always land.
+let nativeMenuOpen = false
 
-// Toggle click-through by polling the cursor against the published UI rects.
-// Polling (instead of hit-testing forwarded mousemove in the renderer, as the
-// recorder island does) is deliberate: no mouse events reach the window during
-// a native file drag, but reading the cursor position still works, so drags
-// can land on the pill.
-function pollNotchCursor(): void {
-  if (!notchWindow || notchWindow.isDestroyed() || !notchWindow.isVisible()) return
+/** Toggle whether the notch window captures the mouse, deduped so both the
+ * cursor poll and the renderer's live hit-test can drive it without spamming
+ * redundant calls or fighting each other (they compute the same truth: is the
+ * pointer over an interactive part of the notch). */
+function setNotchInteractive(next: boolean): void {
+  if (!notchWindow || notchWindow.isDestroyed()) return
+  if (next === notchInteractive) return
+  notchInteractive = next
+  notchWindow.setIgnoreMouseEvents(!next, { forward: true })
+}
+
+/** Is the OS cursor currently over one of the notch's interactive UI rects?
+ * Screen-coordinate based (like the poll), so it works even while the window is
+ * click-through and without any IPC — which makes it a race-free signal for
+ * "this (re)activation was caused by clicking the notch" (see runActivation). */
+function pointerOverNotchUi(): boolean {
+  if (!notchWindow || notchWindow.isDestroyed() || !notchWindow.isVisible()) return false
   const pt = screen.getCursorScreenPoint()
   const wb = notchWindow.getBounds()
-  const inside = notchUiRects.some(
-    (r) =>
-      pt.x >= wb.x + r.x && pt.x < wb.x + r.x + r.width && pt.y >= wb.y + r.y && pt.y < wb.y + r.y + r.height
-  )
-  if (inside === notchInteractive) return
-  notchInteractive = inside
-  notchWindow.setIgnoreMouseEvents(!inside, { forward: true })
+  return pointerInNotchRects(pt.x, pt.y, wb.x, wb.y, notchUiRects)
+}
+
+/** Attach open/close tracking to a native menu so the notch yields clicks to it. */
+function trackNativeMenu(menu: Menu): Menu {
+  menu.on('menu-will-show', () => {
+    nativeMenuOpen = true
+    setNotchInteractive(false)
+  })
+  menu.on('menu-will-close', () => {
+    nativeMenuOpen = false
+  })
+  return menu
+}
+
+// Toggle click-through by polling the cursor against the published UI rects.
+// The renderer's live `elementFromPoint` hit-test (notch:set-interactive) is the
+// primary, latency-free driver for normal mouse use; this poll is the fallback
+// for native file drags, during which no mousemove reaches the window but the
+// cursor position still reads, so drags can land on the pill. Both funnel through
+// setNotchInteractive (which dedupes the OS call); the renderer re-asserts on
+// every move rather than keeping its own dedupe memory, so the two writers can't
+// drift out of sync and leave the window click-through under the cursor.
+function pollNotchCursor(): void {
+  // While a native menu is open, stay click-through so its items (which may drop
+  // over the notch) receive the click instead of the notch eating it.
+  if (nativeMenuOpen) {
+    setNotchInteractive(false)
+    return
+  }
+  if (!notchWindow || notchWindow.isDestroyed() || !notchWindow.isVisible()) return
+  setNotchInteractive(pointerOverNotchUi())
 }
 
 function positionNotch(width: number, height: number): void {
@@ -607,10 +771,10 @@ function createNotchWindow(): void {
   const cursorPoll = setInterval(pollNotchCursor, 100)
   loadRoute(notchWindow, 'notch')
   notchWindow.once('ready-to-show', () => {
-    notchWindow?.show()
-    // Re-assert after show so the level/collection behavior sticks over other
-    // apps and fullscreen Spaces (setting it only pre-show can be dropped).
-    notchWindow?.setAlwaysOnTop(true, process.platform === 'darwin' ? 'pop-up-menu' : 'floating')
+    // Only surfaces if the app isn't frontmost; otherwise it stays created but
+    // hidden until we go to the background. (updateNotchVisibility re-asserts the
+    // always-on-top level after showing.)
+    updateNotchVisibility()
   })
   notchWindow.on('closed', () => {
     clearInterval(cursorPoll)
@@ -644,16 +808,7 @@ app.whenReady().then(() => {
     }
   })
 
-  Menu.setApplicationMenu(
-    buildMenu({
-      newRecording: () => showWidget(),
-      newWindow: () => createEditorWindow({ show: true }),
-      undo: () => editorWindow?.webContents.send('menu:history', 'undo'),
-      redo: () => editorWindow?.webContents.send('menu:history', 'redo'),
-      startExport: () => editorWindow?.webContents.send('menu:export'),
-      hasEditor: () => anyEditorVisible()
-    })
-  )
+  applyApplicationMenu()
 
   recorder.onError = (message) => {
     globalShortcut.unregister('CommandOrControl+Shift+2')
@@ -850,12 +1005,31 @@ app.whenReady().then(() => {
     pollNotchCursor()
   })
 
+  // The renderer hit-tests the live DOM on every forwarded mousemove and reports
+  // whether the pointer is over an interactive part of the notch. This is the
+  // instant, never-stale path (the rect poll is only the drag-time fallback).
+  // Ignored while a native menu is open so its items always get the click.
+  ipcMain.on('notch:set-interactive', (_e, interactive: boolean) => {
+    if (nativeMenuOpen) return
+    setNotchInteractive(!!interactive)
+  })
+
+  // The notch reports every pointer press so the activation handler can tell a
+  // pill click (which must only drop the switcher) from a genuine Cmd-Tab/Dock
+  // return (which must surface the editor).
+  ipcMain.on('notch:interacting', () => {
+    lastNotchInteractionAt = Date.now()
+  })
+
   ipcMain.handle('notch:get-project', () => currentProject)
 
   // The editor publishes its current project (or null when closed). Keep the
   // latest snapshot so a freshly-loaded notch window can pull it on mount.
   ipcMain.on('notch:update', (_e, project: NotchProject | null) => {
     currentProject = project
+    // Remember the last real project so activate() can reopen it even after the
+    // editor is closed and `currentProject` has been reset to null.
+    if (project) lastProjectFolder = project.folder
     notchWindow?.webContents.send('notch:project', project)
   })
 
@@ -981,17 +1155,71 @@ app.whenReady().then(() => {
     if (!isE2E) app.focus({ steal: true })
   })
 
-  app.on('activate', () => {
-    if (isE2E) return
+  // Re-activating the app (Cmd-Tab, Dock click) should surface the editor, not
+  // leave the user staring at the desktop with only the always-on-top notch
+  // pill. Bring the most-recently-focused editor forward if one exists;
+  // otherwise reopen the most recently opened project, falling back to home.
+  // Re-activating the app (Cmd-Tab, Dock click) should surface the editor, not
+  // leave the user staring at the desktop with only the always-on-top notch
+  // pill. The branching lives in the pure, unit-tested `decideActivation`
+  // (see src/main/activation.ts + scripts/engine-test.ts) so it can't silently
+  // regress — this handler only performs the window work the decision asks for.
+  const runActivation = (trigger: ActivationTrigger): void => {
+    const action = decideActivation(
+      {
+        isE2E,
+        isRecording: recorder.isRecording,
+        widgetVisible: !!widgetWindow && !widgetWindow.isDestroyed() && widgetWindow.isVisible(),
+        hasEditorWindow: !!existingEditorWindow(),
+        editorFocused: [...editorWindows].some((w) => !w.isDestroyed() && w.isFocused()),
+        currentProjectFolder: currentProject?.folder ?? null,
+        lastProjectFolder,
+        // Two independent signals that this activation came from the notch, so it
+        // must NOT surface the editor. The timestamp catches a press even if the
+        // cursor has since moved off; the live cursor hit-test is race-free (no
+        // dependence on the notch:interacting IPC arriving before this fires).
+        notchInteracting:
+          Date.now() - lastNotchInteractionAt < NOTCH_INTERACTION_WINDOW_MS || pointerOverNotchUi()
+      },
+      trigger
+    )
+    if (action.type === 'none') return
     applyDockIcon()
-    // Leave hidden editors alone while a capture is running.
-    if (recorder.isRecording) return
-    if (editorWindows.size === 0) {
-      createEditorWindow({ show: true })
-    } else if (editorWindow && !editorWindow.isDestroyed()) {
-      if (editorWindow.isMinimized()) editorWindow.restore()
-      editorWindow.show()
+    // Bring the app to the foreground first, then focus the editor window LAST.
+    // Ordering matters for a fullscreen editor: it lives on its own macOS Space,
+    // and win.focus() is what makes the OS switch to that Space — so it must be
+    // the final call, or app.focus() would leave us on the current Space (with
+    // just the pill showing).
+    app.focus({ steal: true })
+    if (action.type === 'focus-editor') {
+      const win = existingEditorWindow()
+      if (win) {
+        if (win.isMinimized()) win.restore()
+        win.show()
+        win.focus()
+      }
+    } else if (action.type === 'open-project') {
+      routeEditor('editor:open-project', action.folder)
+    } else {
+      routeEditor('editor:open-home')
     }
+  }
+
+  // `activate` (macOS applicationShouldHandleReopen) only fires on Dock click or
+  // reopen *when the app has no ordinary windows* — with the pill on, the app
+  // always has a window, so Cmd-Tab never triggers it. `did-become-active` fires
+  // on every frontmost transition, so it's the reliable signal. Both funnel
+  // through the same decision.
+  app.on('activate', () => runActivation('activate'))
+  app.on('did-become-active', () => runActivation('did-become-active'))
+  // The app dropped to the background (user switched to another app): surface the
+  // notch so its project switcher / file drop target is reachable from outside.
+  // Hiding is driven by window `focus` instead (see createEditorWindow), which a
+  // non-activating pill click can never trigger — so the pill's own dropdown
+  // toggles in place without the notch vanishing or the editor being surfaced.
+  app.on('did-resign-active', () => {
+    appActive = false
+    updateNotchVisibility()
   })
 })
 
@@ -1001,5 +1229,9 @@ app.on('will-quit', () => {
 })
 
 app.on('window-all-closed', () => {
-  app.quit()
+  // On macOS the app is a resident tray/menu-bar app: it stays alive with no
+  // windows so the notch can be toggled back on (or a recording started) from
+  // the tray. Without this, toggling the notch off while it's the only open
+  // window would quit the app. Explicit Quit (⌘Q / tray / menu) still works.
+  if (process.platform !== 'darwin') app.quit()
 })
