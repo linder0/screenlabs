@@ -1,5 +1,6 @@
 import { RedoIcon, ScissorsIcon, TrashIcon, UndoIcon, ZoomFitIcon, ZoomInIcon, ZoomOutIcon } from '@/components/icons'
 import { RangeInput } from '@/ui'
+import { clamp } from '@/util/math'
 
 interface TimelineToolbarProps {
   onSplit: () => void
@@ -20,8 +21,6 @@ interface TimelineToolbarProps {
 const BTN =
   'flex h-7 w-7 flex-none items-center justify-center rounded-md text-fg-dim transition-colors hover:bg-panel-hover hover:text-fg disabled:cursor-default disabled:opacity-40 [&>svg]:block'
 const DIVIDER = 'mx-1 h-4 w-px flex-none bg-border'
-
-const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
 
 /**
  * CapCut-style action bar pinned above the timeline: history + clip edits on the

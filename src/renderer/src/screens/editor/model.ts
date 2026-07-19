@@ -36,10 +36,9 @@ export type ExportState =
 
 // --- Pure helpers ------------------------------------------------------------
 
-export const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, v))
+export { clamp } from '@/util/math'
 
-export const newClipId = (): string => `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-export const newTrackId = (): string => `track-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`
+export { newClipId, newTrackId } from '@/engine/ids'
 
 export const mainOf = (tracks: TrackDoc[]): TrackDoc => tracks.find((t) => t.kind === 'main') ?? tracks[0]
 

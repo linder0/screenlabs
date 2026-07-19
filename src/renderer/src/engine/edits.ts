@@ -1,4 +1,5 @@
 import type { AssetKind, ClipDoc, TrackDoc } from '@shared/types'
+import { newClipId } from './ids'
 
 /**
  * Pure timeline-editing operations over the persisted clip list. All times are
@@ -37,10 +38,6 @@ export function clipOffsets(clips: ClipDoc[]): number[] {
   return offsets
 }
 
-function newId(): string {
-  return `clip-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
-}
-
 /** Split the clip containing global time t into two clips at that point. */
 export function splitAt(clips: ClipDoc[], t: number): ClipDoc[] {
   const offsets = clipOffsets(clips)
@@ -50,7 +47,7 @@ export function splitAt(clips: ClipDoc[], t: number): ClipDoc[] {
     if (local > MIN_CLIP_LEN && local < clipDuration(clip) - MIN_CLIP_LEN) {
       const splitSource = clip.inSec + local
       const left: ClipDoc = { ...clip, outSec: splitSource }
-      const right: ClipDoc = { ...clip, id: newId(), inSec: splitSource }
+      const right: ClipDoc = { ...clip, id: newClipId(), inSec: splitSource }
       return [...clips.slice(0, i), left, right, ...clips.slice(i + 1)]
     }
   }
@@ -68,7 +65,7 @@ export function splitFreeAt(clips: ClipDoc[], t: number, clipId?: string): ClipD
     if (local > MIN_CLIP_LEN && local < clipDuration(clip) - MIN_CLIP_LEN) {
       const splitSource = clip.inSec + local
       const left: ClipDoc = { ...clip, outSec: splitSource }
-      const right: ClipDoc = { ...clip, id: newId(), inSec: splitSource, offsetSec: t }
+      const right: ClipDoc = { ...clip, id: newClipId(), inSec: splitSource, offsetSec: t }
       return [...clips.slice(0, i), left, right, ...clips.slice(i + 1)]
     }
   }
@@ -122,7 +119,7 @@ export function cutRange(clips: ClipDoc[], start: number, end: number): ClipDoc[
     }
     // Trailing piece survives the cut.
     if (end < gEnd - MIN_CLIP_LEN) {
-      out.push({ ...clip, id: newId(), inSec: clip.inSec + (end - gStart) })
+      out.push({ ...clip, id: newClipId(), inSec: clip.inSec + (end - gStart) })
     }
   }
   return out
