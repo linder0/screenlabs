@@ -39,12 +39,6 @@ import EditorHeader from './EditorHeader'
 import Inspector, { InspectorTabs, type TabId } from './inspector/Inspector'
 import MediaPanel from './MediaPanel'
 import { type TimelineTrack } from './timeline/Timeline'
-import {
-  collectClips,
-  planDuplicate,
-  planPaste,
-  type ClipClipboardPayload
-} from '@/engine/clipboard'
 import { reduceAiOps } from './editor/aiOps'
 import { probeAsset } from './editor/probeAsset'
 import PreviewPane from './editor/PreviewPane'
@@ -64,6 +58,7 @@ import {
   type ExportState
 } from './editor/model'
 import { useCanvasInteractions } from './editor/useCanvasInteractions'
+import { useClipClipboard } from './editor/useClipClipboard'
 import { usePanelLayout } from './editor/usePanelLayout'
 import { usePlaybackEngine } from './editor/usePlaybackEngine'
 import { useZoomEditing } from './editor/useZoomEditing'
@@ -365,76 +360,17 @@ export default function EditScreen({
   }, [updateTracks])
 
   // --- Clip clipboard (copy / cut / paste / duplicate) -------------------------
-  // The placement/collision logic is pure and lives in engine/clipboard.ts;
-  // these handlers are thin wrappers that feed it the live doc and id factories.
 
-  const clipboardEnv = useMemo(
-    () => ({ kindOf: (assetId: string) => assetsById.get(assetId)?.kind, newClipId, newTrackId }),
-    [assetsById]
-  )
-
-  /** Copy the selected clips onto the clipboard. Returns whether any copied. */
-  const copySelectedClips = useCallback((): boolean => {
-    const payload = collectClips(
-      docRef.current.tracks,
-      selectedClipIdsRef.current,
-      (clipId) => sequenceRef.current.clipById(clipId)?.offsetSec ?? 0
-    )
-    if (!payload) return false
-    window.clipClipboard.write(JSON.stringify(payload))
-    return true
-  }, [])
-
-  const cutSelectedClips = useCallback((): void => {
-    if (copySelectedClips()) removeSelectedClips()
-  }, [copySelectedClips, removeSelectedClips])
-
-  /** Paste copied clips at the playhead. Returns false when the clipboard holds
-   * no clip payload (so the caller can fall back to media import); returns true
-   * even for a foreign-project payload we can't place, to consume the paste. */
-  const pasteClipsAtPlayhead = useCallback((): boolean => {
-    const raw = window.clipClipboard.read()
-    if (!raw) return false
-    let payload: ClipClipboardPayload
-    try {
-      payload = JSON.parse(raw) as ClipClipboardPayload
-    } catch {
-      return false
-    }
-    const plan = planPaste(docRef.current.tracks, payload, timeRef.current, clipboardEnv)
-    if (plan) {
-      updateTracks(() => plan.tracks)
-      setSelectedClipIds(plan.selectedIds)
-    }
-    return true
-  }, [clipboardEnv, updateTracks])
-
-  const duplicateSelectedClips = useCallback((): void => {
-    const plan = planDuplicate(docRef.current.tracks, selectedClipIdsRef.current, { newClipId })
-    if (!plan) return
-    updateTracks(() => plan.tracks)
-    setSelectedClipIds(plan.selectedIds)
-  }, [updateTracks])
-
-  /** Edit-menu Cut/Copy/Duplicate. Text fields (and live text selections) keep
-   * native behavior, mirroring how undo/redo route through runHistoryAction. */
-  const runClipboardAction = useCallback(
-    (action: 'cut' | 'copy' | 'duplicate'): void => {
-      const isTextEditor = isEditableTarget(document.activeElement)
-      const selection = window.getSelection()
-      const hasTextSelection = selection != null && !selection.isCollapsed
-      if (action !== 'duplicate' && (isTextEditor || hasTextSelection)) {
-        document.execCommand(action)
-        return
-      }
-      if (isTextEditor) return
-      if (action === 'copy') copySelectedClips()
-      else if (action === 'cut') cutSelectedClips()
-      else duplicateSelectedClips()
-    },
-    [copySelectedClips, cutSelectedClips, duplicateSelectedClips]
-  )
-  useEffect(() => window.editorEvents.onClipboardRequested(runClipboardAction), [runClipboardAction])
+  const { pasteClipsAtPlayhead } = useClipClipboard({
+    assetsById,
+    docRef,
+    selectedClipIdsRef,
+    sequenceRef,
+    timeRef,
+    updateTracks,
+    setSelectedClipIds,
+    removeSelectedClips
+  })
 
   // --- Track management ---------------------------------------------------------
 
