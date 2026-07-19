@@ -5,6 +5,7 @@ import { isFullSourceCrop, normalizeSourceCrop } from '@/engine/crop'
 import { canvasPointToVideo, computeCardLayout } from '@/engine/layout'
 import { DEFAULT_OVERLAY_TRANSFORM, type Sequence } from '@/engine/sequence'
 import type { StyleSettings, ZoomRegion } from '@/engine/types'
+import { containsPoint, cropRectFromLayout, cursorForEdges, edgeHits, toCanvasPoint } from '@/engine/hitTest'
 import { clamp } from './model'
 
 export interface CanvasInteractionDeps {
@@ -76,8 +77,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     e.preventDefault()
 
     const bounds = canvas.getBoundingClientRect()
-    const px = ((e.clientX - bounds.left) / bounds.width) * canvas.width
-    const py = ((e.clientY - bounds.top) / bounds.height) * canvas.height
+    const { x: px, y: py } = toCanvasPoint(canvas, bounds, e.clientX, e.clientY)
     const crop = normalizeSourceCrop(styleRef.current.crop)
     const cropEditorStyle = { ...styleRef.current, crop: undefined }
     const layout = computeCardLayout({
@@ -88,20 +88,10 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
       videoWidth: hit.clip.asset.width,
       videoHeight: hit.clip.asset.height
     })
-    const r = {
-      x: layout.cardX + crop.x * layout.cardW,
-      y: layout.cardY + crop.y * layout.cardH,
-      w: crop.width * layout.cardW,
-      h: crop.height * layout.cardH
-    }
+    const r = cropRectFromLayout(layout, crop)
     const handleRadius = 10 * (canvas.width / Math.max(1, bounds.width))
-    const nearLeft = Math.abs(px - r.x) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearRight =
-      Math.abs(px - (r.x + r.w)) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearTop = Math.abs(py - r.y) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
-    const nearBottom =
-      Math.abs(py - (r.y + r.h)) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
-    const inside = px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+    const { left: nearLeft, right: nearRight, top: nearTop, bottom: nearBottom } = edgeHits(r, px, py, handleRadius)
+    const inside = containsPoint(r, px, py)
     const moving = inside && !nearLeft && !nearRight && !nearTop && !nearBottom
     if (!moving && !nearLeft && !nearRight && !nearTop && !nearBottom) return
 
@@ -111,8 +101,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     let finalCrop = crop
     let changed = false
     const point = (ev: PointerEvent): [number, number] => {
-      const x = ((ev.clientX - bounds.left) / bounds.width) * canvas.width
-      const y = ((ev.clientY - bounds.top) / bounds.height) * canvas.height
+      const { x, y } = toCanvasPoint(canvas, bounds, ev.clientX, ev.clientY)
       const [nx, ny] = canvasPointToVideo(layout, hit.clip.asset.width, hit.clip.asset.height, x, y)
       return [clamp(nx, 0, 1), clamp(ny, 0, 1)]
     }
@@ -163,8 +152,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const canvas = canvasRef.current
     if (!canvas || e.button !== 0 || selectedZoomIdRef.current) return
     const rect = canvas.getBoundingClientRect()
-    const px = ((e.clientX - rect.left) / rect.width) * canvas.width
-    const py = ((e.clientY - rect.top) / rect.height) * canvas.height
+    const { x: px, y: py } = toCanvasPoint(canvas, rect, e.clientX, e.clientY)
     const active = sequenceRef.current.overlaysAt(timeRef.current).map((hit) => hit.overlay)
     const handleRadius = 10 * (canvas.width / Math.max(1, rect.width))
     const rectFor = (overlay: (typeof active)[number]) =>
@@ -174,7 +162,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
         canvas.height
       )
     const contains = (r: { x: number; y: number; w: number; h: number }, pad = 0): boolean =>
-      px >= r.x - pad && px <= r.x + r.w + pad && py >= r.y - pad && py <= r.y + r.h + pad
+      containsPoint(r, px, py, pad)
 
     const selected = active.find((overlay) => overlay.doc.id === selectedClipIdRef.current)
     const overlay =
@@ -197,12 +185,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     e.preventDefault()
     const clipId = overlay.doc.id
     const cropEditing = cropModeClipIdRef.current === clipId && overlay.asset.kind === 'image'
-    const nearLeft = Math.abs(px - r.x) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearRight =
-      Math.abs(px - (r.x + r.w)) <= handleRadius && py >= r.y - handleRadius && py <= r.y + r.h + handleRadius
-    const nearTop = Math.abs(py - r.y) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
-    const nearBottom =
-      Math.abs(py - (r.y + r.h)) <= handleRadius && px >= r.x - handleRadius && px <= r.x + r.w + handleRadius
+    const { left: nearLeft, right: nearRight, top: nearTop, bottom: nearBottom } = edgeHits(r, px, py, handleRadius)
     const cornerX = nearLeft ? -1 : nearRight ? 1 : 0
     const cornerY = nearTop ? -1 : nearBottom ? 1 : 0
     const resizing = !cropEditing && (cornerX !== 0 || cornerY !== 0)
@@ -211,10 +194,10 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
 
     const startTransform = overlay.transform
     const startCrop = startTransform.crop ?? { x: 0, y: 0, width: 1, height: 1 }
-    const point = (ev: PointerEvent): { x: number; y: number } => ({
-      x: ((ev.clientX - rect.left) / rect.width) * canvas.width,
-      y: ((ev.clientY - rect.top) / rect.height) * canvas.height
-    })
+    const point = (ev: PointerEvent): { x: number; y: number } => {
+      const { x, y } = toCanvasPoint(canvas, rect, ev.clientX, ev.clientY)
+      return { x, y }
+    }
     const onMove = (ev: PointerEvent): void => {
       const p = point(ev)
       if (cropping) {
@@ -307,8 +290,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const canvas = canvasRef.current
     if (!canvas) return
     const rect = canvas.getBoundingClientRect()
-    const px = ((e.clientX - rect.left) / rect.width) * canvas.width
-    const py = ((e.clientY - rect.top) / rect.height) * canvas.height
+    const { x: px, y: py } = toCanvasPoint(canvas, rect, e.clientX, e.clientY)
     const hit = [...sequenceRef.current.overlaysAt(timeRef.current)]
       .reverse()
       .find(({ overlay }) => {
@@ -317,7 +299,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
           canvas.width,
           canvas.height
         )
-        return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+        return containsPoint(r, px, py)
       })
     if (!hit || hit.overlay.asset.kind !== 'image') return
     e.preventDefault()
@@ -336,8 +318,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
         return
       }
       const bounds = canvas.getBoundingClientRect()
-      const px = ((e.clientX - bounds.left) / bounds.width) * canvas.width
-      const py = ((e.clientY - bounds.top) / bounds.height) * canvas.height
+      const { x: px, y: py } = toCanvasPoint(canvas, bounds, e.clientX, e.clientY)
       const crop = normalizeSourceCrop(screenCropDraftRef.current ?? styleRef.current.crop)
       const layout = computeCardLayout({
         style: { ...styleRef.current, crop: undefined },
@@ -347,23 +328,9 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
         videoWidth: hit.clip.asset.width,
         videoHeight: hit.clip.asset.height
       })
-      const r = {
-        x: layout.cardX + crop.x * layout.cardW,
-        y: layout.cardY + crop.y * layout.cardH,
-        w: crop.width * layout.cardW,
-        h: crop.height * layout.cardH
-      }
+      const r = cropRectFromLayout(layout, crop)
       const radius = 10 * (canvas.width / Math.max(1, bounds.width))
-      const nearLeft = Math.abs(px - r.x) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearRight = Math.abs(px - (r.x + r.w)) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearTop = Math.abs(py - r.y) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      const nearBottom = Math.abs(py - (r.y + r.h)) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      let next = 'default'
-      if ((nearLeft && nearTop) || (nearRight && nearBottom)) next = 'nwse-resize'
-      else if ((nearRight && nearTop) || (nearLeft && nearBottom)) next = 'nesw-resize'
-      else if (nearLeft || nearRight) next = 'ew-resize'
-      else if (nearTop || nearBottom) next = 'ns-resize'
-      else if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) next = 'move'
+      const next = cursorForEdges(edgeHits(r, px, py, radius), containsPoint(r, px, py))
       setPreviewCursor((current) => (current === next ? current : next))
       return
     }
@@ -374,8 +341,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const canvas = canvasRef.current
     if (!canvas) return
     const bounds = canvas.getBoundingClientRect()
-    const px = ((e.clientX - bounds.left) / bounds.width) * canvas.width
-    const py = ((e.clientY - bounds.top) / bounds.height) * canvas.height
+    const { x: px, y: py } = toCanvasPoint(canvas, bounds, e.clientX, e.clientY)
     const active = sequenceRef.current.overlaysAt(timeRef.current).map((hit) => hit.overlay)
     const selected = active.find((overlay) => overlay.doc.id === selectedClipIdRef.current)
     let next = 'default'
@@ -386,15 +352,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
         canvas.height
       )
       const radius = 10 * (canvas.width / Math.max(1, bounds.width))
-      const nearLeft = Math.abs(px - r.x) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearRight = Math.abs(px - (r.x + r.w)) <= radius && py >= r.y - radius && py <= r.y + r.h + radius
-      const nearTop = Math.abs(py - r.y) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      const nearBottom = Math.abs(py - (r.y + r.h)) <= radius && px >= r.x - radius && px <= r.x + r.w + radius
-      if ((nearLeft && nearTop) || (nearRight && nearBottom)) next = 'nwse-resize'
-      else if ((nearRight && nearTop) || (nearLeft && nearBottom)) next = 'nesw-resize'
-      else if (nearLeft || nearRight) next = 'ew-resize'
-      else if (nearTop || nearBottom) next = 'ns-resize'
-      else if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) next = 'move'
+      next = cursorForEdges(edgeHits(r, px, py, radius), containsPoint(r, px, py))
     }
     if (next === 'default') {
       const overUnselected = [...active].reverse().some((overlay) => {
@@ -403,7 +361,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
           canvas.width,
           canvas.height
         )
-        return px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+        return containsPoint(r, px, py)
       })
       if (overUnselected) next = 'pointer'
     }
@@ -419,8 +377,7 @@ export function useCanvasInteractions(deps: CanvasInteractionDeps): CanvasIntera
     const hit = sequenceRef.current.clipAt(timeRef.current)
     if (!canvas || !hit) return
     const rect = canvas.getBoundingClientRect()
-    const bx = ((e.clientX - rect.left) / rect.width) * canvas.width
-    const by = ((e.clientY - rect.top) / rect.height) * canvas.height
+    const { x: bx, y: by } = toCanvasPoint(canvas, rect, e.clientX, e.clientY)
     const cam = sequenceRef.current.evaluate(timeRef.current).camera
     const layout = computeCardLayout({
       style,
