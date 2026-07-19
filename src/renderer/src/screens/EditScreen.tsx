@@ -31,6 +31,7 @@ import {
   type Sequence
 } from '@/engine/sequence'
 import { outputDimensions, styleFromDoc, type StyleSettings, type ZoomRegion } from '@/engine/types'
+import { pathsFromFileList } from '@/util/files'
 import { useAi, type AiOp } from '@/util/useAi'
 import { useHistory } from '@/util/useHistory'
 import { useMediaPool } from '@/util/useMediaPool'
@@ -768,15 +769,7 @@ export default function EditScreen({
         return
       }
       const files = Array.from(e.clipboardData?.files ?? [])
-      const paths = files
-        .map((f) => {
-          try {
-            return window.media.getFilePath(f)
-          } catch {
-            return ''
-          }
-        })
-        .filter(Boolean)
+      const paths = pathsFromFileList(files)
       if (paths.length > 0) {
         e.preventDefault()
         void importPathsRef.current(paths)
@@ -1131,15 +1124,7 @@ export default function EditScreen({
       }}
       onDrop={(e) => {
         const files = Array.from(e.dataTransfer.files)
-        const paths = files
-          .map((f) => {
-            try {
-              return window.media.getFilePath(f)
-            } catch {
-              return ''
-            }
-          })
-          .filter(Boolean)
+        const paths = pathsFromFileList(files)
         if (paths.length > 0) {
           e.preventDefault()
           void importPaths(paths)

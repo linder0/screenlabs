@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AssetKind, NotchFile, NotchProject, ProjectInfo } from '@shared/types'
 import { formatTime } from '@/util/format'
+import { pathsFromFileList } from '@/util/files'
 import { cn } from '@/ui'
 import { ChevronDownIcon, FilmIcon, ImageIcon, RecordIcon } from '@/components/icons'
 import appIcon from '@/assets/icon.png'
@@ -276,15 +277,7 @@ export default function NotchHud(): React.JSX.Element {
       e.preventDefault()
       setDropActive(false)
       if (!projectRef.current) return
-      const paths = Array.from(e.dataTransfer!.files)
-        .map((f) => {
-          try {
-            return window.media.getFilePath(f)
-          } catch {
-            return ''
-          }
-        })
-        .filter(Boolean)
+      const paths = pathsFromFileList(Array.from(e.dataTransfer!.files))
       if (paths.length === 0) return
       window.notch.importFiles(paths)
       setRevealFiles(true)

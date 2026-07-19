@@ -3,6 +3,7 @@ import type { AssetKind, LoadedAsset, MediaFolder } from '@shared/types'
 import PosterThumb from '@/components/PosterThumb'
 import { ChevronDownIcon, FolderIcon, GridIcon, ListIcon, PlusIcon, TrashIcon } from '@/components/icons'
 import { formatTime } from '@/util/format'
+import { pathsFromFileList } from '@/util/files'
 import { cn, ConfirmDialog } from '@/ui'
 import { ASSET_DRAG_TYPE } from './timeline/ClipsLane'
 
@@ -392,7 +393,7 @@ export default function MediaPanel({
         className="hidden"
         onChange={(e) => {
           const files = Array.from(e.target.files ?? [])
-          const paths = files.map((f) => window.media.getFilePath(f)).filter(Boolean)
+          const paths = pathsFromFileList(files)
           if (paths.length) onImportPaths(paths)
           e.target.value = ''
         }}

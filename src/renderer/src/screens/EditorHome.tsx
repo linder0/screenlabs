@@ -13,20 +13,13 @@ import {
   TrashIcon
 } from '@/components/icons'
 import { Badge, cn, ConfirmDialog, Kbd } from '@/ui'
+import { formatDuration } from '@/util/format'
 
 type ViewMode = 'grid' | 'list'
 type PendingDelete =
   | { kind: 'project'; item: ProjectInfo }
   | { kind: 'recording'; item: RecordingInfo }
 const VIEW_KEY = 'home.recentView'
-
-function formatDuration(sec: number): string {
-  if (!sec || sec < 0) return '—'
-  const total = Math.round(sec)
-  const m = Math.floor(total / 60)
-  const s = total % 60
-  return `${m}:${String(s).padStart(2, '0')}`
-}
 
 function formatDate(ms: number): string {
   const d = new Date(ms)
